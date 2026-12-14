@@ -17,6 +17,7 @@ use crate::types::Type;
 mod calls;
 mod context_managers;
 mod expressions;
+mod lean_guard;
 mod matches;
 mod module_symbols;
 mod signatures;
