@@ -1,26 +1,27 @@
-# Experimental Lean effect backend
+# Experimental Lean backend for Python
 
-This is a development-only proof of concept, not a production security
-boundary or a complete formalization of Python. Normal builds retain the
-existing static verifier and require no Lean installation.
+Efct can use Lean 4 to refine its Rust static analysis of exact integer
+operations in Python. This is an experimental build option on Unix. The
+standard Python and npm packages use the Rust analyzer without Lean.
 
-## Scope
+## Supported proofs
 
-For a Python if condition whose truth is unknown to the static analyzer,
-the backend attempts to prove the condition or its negation universally
-over exact integer locals. It translates only a closed expression fragment:
-integer literals, local names, unary plus/minus, addition, subtraction,
-multiplication and single integer comparisons. Lean's built-in omega
-tactic primarily handles linear arithmetic; unsupported/nonlinear goals
-remain unknown. No user-provided Lean scripts or hypotheses are accepted.
+Efct derives obligations from its existing Python HIR. The arithmetic
+fragment consists of integer literals, unary plus and minus, addition,
+subtraction, multiplication, and comparisons. The only variables are
+parameters declared as exact `int` that the function never rebinds. Runtime
+boundaries use CPython exact-type checks, which exclude booleans and integer
+subclasses. Lean's `omega` tactic can solve linear arithmetic obligations and
+may leave nonlinear goals unresolved.
 
-The condition and both branches are still checked by the existing analyzer.
-A proved truth value uses the existing unreachable-branch effect and control
-flow handling. The condition's own effects are never removed. If Lean cannot
-prove a goal, is absent, fails to start, times out or reports unexpected
-axioms/output, the original conservative analysis is used.
-
-For example, on a Lean-enabled build this should pass:
+Efct can eliminate a branch's effects when it proves an `if` comparison
+always true or false. It checks both branches and retains the effects of
+evaluating the condition. Within a branch it can use the truth value of a
+supported enclosing comparison to prove that a nested branch is unreachable,
+a divisor is nonzero, or an index of a homogeneous fixed tuple is within
+Python's positive or negative bounds. If only one branch falls through, its
+comparison also applies to later statements in the same block. Unsupported
+expressions and inconclusive proofs retain the ordinary static result.
 
 ```python
 from efct import pure
@@ -30,55 +31,60 @@ def calculate(x: int) -> int:
     if x + 1 <= x:
         print("unreachable")
     return x * 2
-```
 
-Replacing the condition with x > 0 must still be rejected.
+@pure()
+def safe_divide(x: int, divisor: int) -> int:
+    if divisor == 0:
+        return 0
+    return x // divisor
+
+@pure()
+def lookup(x: int, i: int) -> int:
+    if i >= -2:
+        if i < 2:
+            return (x, 5)[i]
+    return 0
+```
 
 ## Build and test
 
-Use an independently trusted, locally installed Lean 4 toolchain. Do not
-point the setting at an elan shim or an executable supplied by the project
-under verification. The path must be absolute and refer to the actual Lean
-binary, typically in the installed toolchain's bin directory.
+Install Lean 4.31.0 from its official release and verify the archive before
+extracting it. The Linux x86-64 CI job verifies a pinned archive SHA-256 and
+tests both the Rust analyzer and the installed Python package. Use an absolute
+path to the actual Lean executable in an installation controlled by the build
+and deployment operator.
 
 ```sh
-# Set an explicit trusted path at build time, not at verification time.
-export EFCT_EXPERIMENTAL_LEAN_BIN=/absolute/path/to/toolchain/bin/lean
+export EFCT_EXPERIMENTAL_LEAN_BIN=/absolute/path/to/lean-4.31.0-linux/bin/lean
 "$EFCT_EXPERIMENTAL_LEAN_BIN" --version
-cargo test -p efct-language-python lean_guard
+cargo test --locked -p efct-language-python
 
-# From a Python 3.13/3.14 development environment with maturin installed:
+# From an active CPython 3.13 or 3.14 development environment
 maturin develop
-EFCT_TEST_LEAN=1 python -m pytest tests/integration/analyzer/test_lean_guard.py
-
-# Restore the default static-only build:
-unset EFCT_EXPERIMENTAL_LEAN_BIN
-cargo test -p efct-language-python
-maturin develop
+EFCT_TEST_LEAN=1 python -m pytest
 ```
 
-The Rust unit test exercises the actual Lean binary when configured; without
-it, the default fallback is tested. EFCT_TEST_LEAN only selects Python test
-cases and cannot enable the proof backend in a prebuilt extension.
+For the static baseline, unset both variables and rebuild the extension before
+running the same tests. `EFCT_TEST_LEAN` only sets the tests' expectations.
 
-## Trust model and remaining work
+## Proof checking and trust
 
-The configured Lean executable, its installed libraries, OS/process
-environment and Rust source-to-proposition translation are trusted. The
-compiler's exit status and a conservative audit of the fixed theorem's
-axiom report are checked; sorryAx and unexpected output are rejected.
-Generated scripts contain only validated integer literals, fresh binder
-names and fixed operators/tactics. The environment is cleared and the
-process has a time limit. This is not a sandbox.
+Each request carries one typed integer obligation and its lexical hypotheses.
+The Lean kernel checks a theorem proving one of two universally quantified
+alternatives. A fixed Lean audit checks the theorem's target and proof
+constructor and permits only `propext` and `Quot.sound` in the transitive axiom
+set. A separate process handles each request. Efct clears its environment,
+limits its output and wall time, and passes Lean thread, memory and heartbeat
+limits. It deduplicates obligations within one module analysis and caps the
+number of requests and time spent on proofs. An unavailable executable, invalid
+proof, subprocess failure or exhausted budget falls back to the Rust analyzer.
 
-The build path is fixed, but toolchain contents/version are not yet pinned
-by an integrity manifest and the binary/library installation must be kept
-immutable by the operator. There is no proof replay/cache, receipt binding
-or per-project isolation yet. Before enabling this by default or shipping
-a Lean-enabled binary, implement toolchain identity and integrity checks,
-independent proof auditing, resource limits/isolation, and certificate
-integration. Do not use this experiment as a security boundary.
-
-Next: structured proof obligations, nonzero and bounds proofs, a cache
-bound to the semantic model and toolchain, and a shared backend interface
-for Python and ECMAScript. Keep unknown results fail-closed.
+Efct trusts the configured Lean installation and its imports, the Rust
+translation, the existing runtime contracts, and the host. The subprocess uses
+the host's ordinary process permissions. Keep the entire Lean installation
+immutable and outside directories writable by Python projects under
+verification. The experimental build has no production sandbox, runtime
+toolchain-integrity manifest or portable proof receipts. Existing certificates
+bind source and runtime dependencies, with Lean proof provenance outside their
+public format. Broader Python semantics and ECMAScript have their own modeling
+requirements.

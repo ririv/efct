@@ -1,288 +1,358 @@
-//! Experimental Lean-backed reachability for exact Python integer guards.
-//! The ordinary verifier remains the default. Only a trusted build can opt in.
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+//! Proof obligations over immutable, exact Python integer parameters.
+mod compiler;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Display, Write};
 use std::time::{Duration, Instant};
 
 use efct_protocol::{BinaryOperator, ComparisonOperator, ConstantValue, UnaryOperator};
 
-use crate::hir::Expression;
+use crate::hir::{Expression, Function};
 use crate::types::Type;
 
-use super::typing::StaticBoolean;
+use super::FunctionSignature;
+use super::typing::{StaticBoolean, statements_bind_name};
 
 const LEAN_BIN: Option<&str> = option_env!("EFCT_EXPERIMENTAL_LEAN_BIN");
-const MAX_SCRIPT_BYTES: usize = 2048;
-const MAX_DEPTH: usize = 16;
-const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PROOFS: usize = 32;
+const MAX_MODULE_PROOF_TIME: Duration = Duration::from_secs(12);
+const MAX_ASSUMPTIONS: usize = 8;
+const MAX_TERM_DEPTH: usize = 12;
+const MAX_TERM_NODES: usize = 64;
 
-/// All variables are universally quantified exact integers; no path facts,
-/// source identifiers, external calls or user-supplied Lean code are trusted.
-pub(super) fn prove_guard(
-    expression: &Expression,
-    locals: &BTreeMap<String, Type>,
-) -> StaticBoolean {
-    let Some(bin) = LEAN_BIN else {
-        return StaticBoolean::Unknown;
-    };
-    let Some((binders, proposition)) = render_guard(expression, locals) else {
-        return StaticBoolean::Unknown;
-    };
-    let bin = Path::new(bin);
-    if check(bin, &binders, &format!("¬ ({proposition})")) {
-        StaticBoolean::False
-    } else if check(bin, &binders, &proposition) {
-        StaticBoolean::True
-    } else {
-        StaticBoolean::Unknown
-    }
+#[derive(Default)]
+pub(super) struct ProofCache {
+    outcomes: RefCell<BTreeMap<String, StaticBoolean>>,
+    elapsed: Cell<Duration>,
 }
 
-fn render_guard(
-    expression: &Expression,
-    locals: &BTreeMap<String, Type>,
-) -> Option<(String, String)> {
-    let Expression::Compare {
-        left,
-        operators,
-        comparators,
-        ..
-    } = expression else {
-        return None;
-    };
-    let [operator] = operators.as_slice() else {
-        return None;
-    };
-    let [right] = comparators.as_slice() else {
-        return None;
-    };
-    let operator = match operator {
-        ComparisonOperator::Equal => "=",
-        ComparisonOperator::NotEqual => "≠",
-        ComparisonOperator::Less => "<",
-        ComparisonOperator::LessEqual => "≤",
-        ComparisonOperator::Greater => ">",
-        ComparisonOperator::GreaterEqual => "≥",
-        _ => return None,
-    };
-    let mut variables = BTreeMap::new();
-    let lhs = render_int(left, locals, &mut variables, 0)?;
-    let rhs = render_int(right, locals, &mut variables, 0)?;
-    let binders = (0..variables.len())
-        .map(|index| format!(" (v{index} : Int)"))
-        .collect::<Vec<_>>()
-        .join("");
-    Some((binders, format!("{lhs} {operator} {rhs}")))
-}
-
-fn render_int(
-    expression: &Expression,
-    locals: &BTreeMap<String, Type>,
-    variables: &mut BTreeMap<String, usize>,
-    depth: usize,
-) -> Option<String> {
-    if depth >= MAX_DEPTH {
-        return None;
-    }
-    let result = match expression {
-        Expression::Name { identifier, .. } if locals.get(identifier) == Some(&Type::Int) => {
-            let next = variables.len();
-            let index = variables.entry(identifier.clone()).or_insert(next);
-            format!("v{index}")
-        }
-        Expression::Constant {
-            value: ConstantValue::Int(value),
-            ..
-        } => {
-            let digits = value.strip_prefix('-').unwrap_or(value);
-            if digits.is_empty()
-                || digits.len() > 64
-                || !digits.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                return None;
-            }
-            format!("({value} : Int)")
-        }
-        Expression::Unary { operator, operand, .. } => {
-            let operand = render_int(operand, locals, variables, depth + 1)?;
-            match operator {
-                UnaryOperator::Positive => operand,
-                UnaryOperator::Negative => format!("(-{operand})"),
-                _ => return None,
-            }
-        }
-        Expression::Binary { operator, left, right, .. } => {
-            let operator = match operator {
-                BinaryOperator::Add => "+",
-                BinaryOperator::Subtract => "-",
-                BinaryOperator::Multiply => "*",
-                _ => return None,
-            };
-            let left = render_int(left, locals, variables, depth + 1)?;
-            let right = render_int(right, locals, variables, depth + 1)?;
-            format!("({left} {operator} {right})")
-        }
-        _ => return None,
-    };
-    (result.len() <= MAX_SCRIPT_BYTES).then_some(result)
-}
-
-fn check(bin: &Path, binders: &str, proposition: &str) -> bool {
-    // Never resolve a compiler through PATH or through a runtime environment
-    // override. The build-time path and its entire installed toolchain are TCB.
-    if !bin.is_absolute() || !bin.is_file() {
-        return false;
-    }
-    let Some(directory) = bin.parent() else {
-        return false;
-    };
-    let script = format!(
-        "import Lean\nset_option warningAsError true\nset_option maxHeartbeats 100000\ntheorem efct_guard{binders} : {proposition} := by omega\n#print axioms efct_guard\n"
-    );
-    if script.len() > MAX_SCRIPT_BYTES {
-        return false;
-    }
-    let Ok(mut child) = Command::new(bin)
-        .arg("--stdin")
-        .current_dir(directory)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let sent = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(script.as_bytes()).is_ok());
-    if !sent {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    }
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let Some(stdout) = child.stdout.take() else {
-                    return false;
-                };
-                let mut output = String::new();
-                return stdout.take(4097).read_to_string(&mut output).is_ok()
-                    && output.len() <= 4096
-                    && accepted_axioms(&output);
-            }
-            Ok(Some(_)) => return false,
-            Ok(None) if started.elapsed() < TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
-// A conservative audit of the fixed compiler's report. Unknown report formats
-// and nonstandard axioms (including sorryAx) never authorize a branch removal.
-fn accepted_axioms(output: &str) -> bool {
-    let output = output.trim();
-    if output == "'efct_guard' does not depend on any axioms" {
-        return true;
-    }
-    let Some(axioms) = output
-        .strip_prefix("'efct_guard' depends on axioms:")
-        .map(str::trim)
-        .and_then(|value| value.strip_prefix('['))
-        .and_then(|value| value.strip_suffix(']'))
-    else {
-        return false;
-    };
-    axioms.split(',').all(|axiom| {
-        matches!(axiom.trim(), "propext" | "Classical.choice" | "Quot.sound")
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use efct_protocol::SourceSpan;
-
-    fn span() -> SourceSpan {
-        SourceSpan {
-            start_line: 1,
-            start_utf8_byte: 0,
-            end_line: 1,
-            end_utf8_byte: 1,
-        }
-    }
-
-    fn name(identifier: &str) -> Expression {
-        Expression::Name { identifier: identifier.to_owned(), span: span() }
-    }
-
-    fn literal(value: &str) -> Expression {
-        Expression::Constant { value: ConstantValue::Int(value.to_owned()), span: span() }
-    }
-
-    fn guard(operator: ComparisonOperator) -> Expression {
-        Expression::Compare {
-            left: Box::new(Expression::Binary {
-                operator: BinaryOperator::Add,
-                left: Box::new(name("x")),
-                right: Box::new(literal("1")),
-                span: span(),
-            }),
-            operators: vec![operator],
-            comparators: vec![name("x")],
-            span: span(),
-        }
-    }
-
-    #[test]
-    fn renders_only_exact_ints_and_fresh_names() {
-        let locals = BTreeMap::from([("x".to_owned(), Type::Int)]);
-        assert_eq!(
-            render_guard(&guard(ComparisonOperator::LessEqual), &locals),
-            Some((" (v0 : Int)".to_owned(), "(v0 + (1 : Int)) ≤ v0".to_owned()))
-        );
-        assert!(render_guard(&guard(ComparisonOperator::LessEqual), &BTreeMap::new()).is_none());
-        let bool_locals = BTreeMap::from([("x".to_owned(), Type::Bool)]);
-        assert!(render_guard(&guard(ComparisonOperator::LessEqual), &bool_locals).is_none());
-        assert!(render_int(&literal("1); sorry"), &locals, &mut BTreeMap::new(), 0).is_none());
-    }
-
-    #[test]
-    fn rejects_untrusted_axioms_or_unexpected_output() {
-        assert!(accepted_axioms("'efct_guard' does not depend on any axioms"));
-        assert!(accepted_axioms("'efct_guard' depends on axioms: [propext, Quot.sound]"));
-        assert!(!accepted_axioms("'efct_guard' depends on axioms: [sorryAx]"));
-        assert!(!accepted_axioms(""));
-        assert!(!accepted_axioms("success"));
-    }
-
-    #[test]
-    fn real_lean_proves_false_and_true_but_not_a_variable_guard() {
-        let locals = BTreeMap::from([("x".to_owned(), Type::Int)]);
-        let false_guard = guard(ComparisonOperator::LessEqual);
-        if LEAN_BIN.is_none() {
-            assert_eq!(prove_guard(&false_guard, &locals), StaticBoolean::Unknown);
-            return;
-        }
-        assert_eq!(prove_guard(&false_guard, &locals), StaticBoolean::False);
-        assert_eq!(prove_guard(&guard(ComparisonOperator::Greater), &locals), StaticBoolean::True);
-        let variable_guard = Expression::Compare {
-            left: Box::new(name("x")),
-            operators: vec![ComparisonOperator::Greater],
-            comparators: vec![literal("0")],
-            span: span(),
+impl ProofCache {
+    fn check(&self, script: String) -> StaticBoolean {
+        let Some(bin) = LEAN_BIN else {
+            return StaticBoolean::Unknown;
         };
-        assert_eq!(prove_guard(&variable_guard, &locals), StaticBoolean::Unknown);
+        let mut cache = self.outcomes.borrow_mut();
+        if let Some(&result) = cache.get(&script) {
+            return result;
+        }
+        let elapsed = self.elapsed.get();
+        if cache.len() >= MAX_PROOFS || elapsed >= MAX_MODULE_PROOF_TIME {
+            return StaticBoolean::Unknown;
+        }
+        let started = Instant::now();
+        let result = compiler::check(bin, &script, MAX_MODULE_PROOF_TIME - elapsed);
+        self.elapsed.set(elapsed.saturating_add(started.elapsed()));
+        cache.insert(script, result);
+        result
+    }
+}
+
+pub(super) struct ProofContext<'a> {
+    cache: &'a ProofCache,
+    parameters: BTreeMap<&'a str, usize>,
+    assumptions: Vec<(Predicate, bool)>,
+}
+
+impl<'a> ProofContext<'a> {
+    pub(super) fn new(
+        cache: &'a ProofCache,
+        function: &'a Function,
+        signature: &FunctionSignature,
+    ) -> Self {
+        let mut parameters = BTreeMap::new();
+        if LEAN_BIN.is_some() {
+            for (index, (parameter, parameter_type)) in function
+                .parameters
+                .iter()
+                .zip(&signature.parameters)
+                .enumerate()
+            {
+                if *parameter_type == Type::Int
+                    && !statements_bind_name(&function.body, &parameter.name)
+                {
+                    parameters.insert(parameter.name.as_str(), index);
+                }
+            }
+        }
+        Self {
+            cache,
+            parameters,
+            assumptions: Vec::new(),
+        }
+    }
+
+    pub(super) fn guard(&self, expression: &Expression) -> Option<Predicate> {
+        LEAN_BIN?;
+        let Expression::Compare {
+            left,
+            operators,
+            comparators,
+            ..
+        } = expression
+        else {
+            return None;
+        };
+        let ([operator], [right]) = (operators.as_slice(), comparators.as_slice()) else {
+            return None;
+        };
+        let relation = match operator {
+            ComparisonOperator::Equal => Relation::Equal,
+            ComparisonOperator::NotEqual => Relation::NotEqual,
+            ComparisonOperator::Less => Relation::Less,
+            ComparisonOperator::LessEqual => Relation::LessEqual,
+            ComparisonOperator::Greater => Relation::Greater,
+            ComparisonOperator::GreaterEqual => Relation::GreaterEqual,
+            _ => return None,
+        };
+        let mut budget = MAX_TERM_NODES;
+        Some(Predicate(Goal::Compare(
+            self.integer(left, 0, &mut budget)?,
+            relation,
+            self.integer(right, 0, &mut budget)?,
+        )))
+    }
+
+    pub(super) fn prove(&self, predicate: &Predicate) -> StaticBoolean {
+        if self.assumptions.is_empty() && predicate.0.varies_for_unconstrained_parameters() {
+            return StaticBoolean::Unknown;
+        }
+        let mut parameters = BTreeSet::new();
+        predicate.0.parameters(&mut parameters);
+        for (assumption, _) in &self.assumptions {
+            assumption.0.parameters(&mut parameters);
+        }
+        let mut prefix = String::new();
+        if !parameters.is_empty() {
+            prefix.push('∀');
+            for index in parameters {
+                write!(prefix, " (v{index} : Int)").expect("writing to a String cannot fail");
+            }
+            prefix.push_str(", ");
+        }
+        for (assumption, is_true) in &self.assumptions {
+            let negation = if *is_true { "" } else { "¬ " };
+            write!(prefix, "{negation}({}) → ", assumption.0)
+                .expect("writing to a String cannot fail");
+        }
+        self.cache.check(format!(
+            "def efct_expected : Prop := ({prefix}({0})) ∨ ({prefix}¬ ({0}))\ntheorem efct_guard : efct_expected := by\n  first\n  | left; intros; omega\n  | right; intros; omega\n",
+            predicate.0,
+        ))
+    }
+
+    pub(super) fn depth(&self) -> usize {
+        self.assumptions.len()
+    }
+
+    pub(super) fn push(&mut self, predicate: Option<&Predicate>, is_true: bool) -> usize {
+        let previous_len = self.depth();
+        if previous_len < MAX_ASSUMPTIONS
+            && let Some(predicate) = predicate
+        {
+            self.assumptions.push((predicate.clone(), is_true));
+        }
+        previous_len
+    }
+
+    pub(super) fn restore(&mut self, previous_len: usize) {
+        self.assumptions.truncate(previous_len);
+    }
+
+    pub(super) fn nonzero(&self, expression: &Expression) -> bool {
+        self.prove_integer(expression, |term| {
+            Goal::Compare(term, Relation::NotEqual, Integer::Literal("0".to_owned()))
+        })
+    }
+
+    pub(super) fn tuple_index_in_bounds(&self, expression: &Expression, len: usize) -> bool {
+        self.prove_integer(expression, |index| Goal::TupleBounds(index, len))
+    }
+
+    fn prove_integer(&self, expression: &Expression, goal: impl FnOnce(Integer) -> Goal) -> bool {
+        if LEAN_BIN.is_none() {
+            return false;
+        }
+        let mut budget = MAX_TERM_NODES;
+        self.integer(expression, 0, &mut budget)
+            .is_some_and(|term| self.prove(&Predicate(goal(term))) == StaticBoolean::True)
+    }
+
+    fn integer(
+        &self,
+        expression: &Expression,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Option<Integer> {
+        if depth >= MAX_TERM_DEPTH {
+            return None;
+        }
+        *budget = budget.checked_sub(1)?;
+        match expression {
+            Expression::Name { identifier, .. } => self
+                .parameters
+                .get(identifier.as_str())
+                .copied()
+                .map(Integer::Parameter),
+            Expression::Constant {
+                value: ConstantValue::Int(value),
+                ..
+            } => {
+                let digits = value.strip_prefix('-').unwrap_or(value);
+                (!digits.is_empty()
+                    && digits.len() <= 64
+                    && digits.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| Integer::Literal(value.clone()))
+            }
+            Expression::Unary {
+                operator, operand, ..
+            } => {
+                let value = self.integer(operand, depth + 1, budget)?;
+                match operator {
+                    UnaryOperator::Positive => Some(value),
+                    UnaryOperator::Negative => Some(Integer::Negate(Box::new(value))),
+                    _ => None,
+                }
+            }
+            Expression::Binary {
+                operator,
+                left,
+                right,
+                ..
+            } => {
+                let operator = match operator {
+                    BinaryOperator::Add => Arithmetic::Add,
+                    BinaryOperator::Subtract => Arithmetic::Subtract,
+                    BinaryOperator::Multiply => Arithmetic::Multiply,
+                    _ => return None,
+                };
+                Some(Integer::Binary(
+                    Box::new(self.integer(left, depth + 1, budget)?),
+                    operator,
+                    Box::new(self.integer(right, depth + 1, budget)?),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Predicate(Goal);
+
+#[derive(Clone)]
+enum Goal {
+    Compare(Integer, Relation, Integer),
+    TupleBounds(Integer, usize),
+}
+
+impl Goal {
+    fn varies_for_unconstrained_parameters(&self) -> bool {
+        match self {
+            Self::Compare(Integer::Parameter(left), _, Integer::Parameter(right)) => left != right,
+            Self::Compare(Integer::Parameter(_), _, Integer::Literal(_))
+            | Self::Compare(Integer::Literal(_), _, Integer::Parameter(_))
+            | Self::TupleBounds(Integer::Parameter(_), _) => true,
+            _ => false,
+        }
+    }
+
+    fn parameters(&self, names: &mut BTreeSet<usize>) {
+        match self {
+            Self::Compare(left, _, right) => {
+                left.parameters(names);
+                right.parameters(names);
+            }
+            Self::TupleBounds(index, _) => index.parameters(names),
+        }
+    }
+}
+
+impl Display for Goal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compare(left, relation, right) => write!(formatter, "{left} {relation} {right}"),
+            Self::TupleBounds(index, len) => {
+                write!(
+                    formatter,
+                    "-({len} : Int) ≤ {index} ∧ {index} < ({len} : Int)"
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Integer {
+    Parameter(usize),
+    Literal(String),
+    Negate(Box<Self>),
+    Binary(Box<Self>, Arithmetic, Box<Self>),
+}
+
+impl Integer {
+    fn parameters(&self, names: &mut BTreeSet<usize>) {
+        match self {
+            Self::Parameter(index) => {
+                names.insert(*index);
+            }
+            Self::Literal(_) => {}
+            Self::Negate(operand) => operand.parameters(names),
+            Self::Binary(left, _, right) => {
+                left.parameters(names);
+                right.parameters(names);
+            }
+        }
+    }
+}
+
+impl Display for Integer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parameter(index) => write!(formatter, "v{index}"),
+            Self::Literal(value) => write!(formatter, "({value} : Int)"),
+            Self::Negate(operand) => write!(formatter, "(-{operand})"),
+            Self::Binary(left, operator, right) => write!(formatter, "({left} {operator} {right})"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+}
+
+impl Display for Arithmetic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Add => "+",
+            Self::Subtract => "-",
+            Self::Multiply => "*",
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Relation {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+impl Display for Relation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Equal => "=",
+            Self::NotEqual => "≠",
+            Self::Less => "<",
+            Self::LessEqual => "≤",
+            Self::Greater => ">",
+            Self::GreaterEqual => "≥",
+        })
     }
 }

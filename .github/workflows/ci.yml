@@ -77,3 +77,46 @@ jobs:
 
       - name: Check installed command
         run: efct --version
+
+  lean:
+    name: Ubuntu / CPython 3.13 and Lean 4.31.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      EFCT_TEST_LEAN: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Install Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install and verify the pinned Lean toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=lean-4.31.0-linux.tar.zst
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://github.com/leanprover/lean4/releases/download/v4.31.0/$archive"
+          printf '%s  %s\n' '07a633cc8d9151cbc08825ea4cdda50d4b02a2c9cb852c0131b13046f49cad7f' "$archive" |
+            sha256sum --check
+          tar --zstd -xf "$archive"
+          lean="$PWD/lean-4.31.0-linux/bin/lean"
+          "$lean" --version
+          printf 'EFCT_EXPERIMENTAL_LEAN_BIN=%s\n' "$lean" >> "$GITHUB_ENV"
+
+      - name: Run Rust tests with Lean
+        run: cargo test --locked -p efct-language-python
+
+      - name: Build and install the Lean-enabled wheel
+        run: |
+          python -m pip install "maturin>=1.9,<2.0" "pytest>=8.4,<9"
+          maturin build --locked --interpreter python --out dist
+          python -m pip install --no-deps dist/efct-*.whl
+
+      - name: Run Python tests with Lean
+        run: python -m pytest
