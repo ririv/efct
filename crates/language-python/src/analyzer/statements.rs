@@ -502,6 +502,11 @@ impl FunctionAnalyzer<'_> {
         span: SourceSpan,
     ) -> Option<StatementAnalysis> {
         let truth = static_boolean(condition);
+        let truth = if truth == StaticBoolean::Unknown {
+            super::lean_guard::prove_guard(condition, &self.locals)
+        } else {
+            truth
+        };
         let condition = self.analyze_expression(condition)?;
         if condition.value.is_never() {
             return Some(StatementAnalysis::from_parts(
