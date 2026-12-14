@@ -6,44 +6,45 @@ standard Python and npm packages use the Rust analyzer without Lean.
 
 ## Supported proofs
 
-Efct derives obligations from its existing Python HIR. The arithmetic
-fragment consists of integer literals, unary plus and minus, addition,
-subtraction, multiplication, and comparisons. The only variables are
-parameters declared as exact `int` that the function never rebinds. Runtime
-boundaries use CPython exact-type checks, which exclude booleans and integer
-subclasses. Lean's `omega` tactic can solve linear arithmetic obligations and
-may leave nonlinear goals unresolved.
+Efct derives obligations from the existing Python HIR. It models integer
+literals, unary plus and minus, addition, subtraction, multiplication, and
+comparisons over parameters declared as exact `int` that the function never
+rebinds. Runtime boundaries enforce CPython exact types. Conditions can
+combine these comparisons with `and`, `or`, `not`, and Python chained
+comparisons. Lean's `omega` tactic handles linear arithmetic. The checker
+also uses a kernel-checked nonnegativity lemma to reason about products
+of an integer expression with itself.
 
-Efct can eliminate a branch's effects when it proves an `if` comparison
-always true or false. It checks both branches and retains the effects of
-evaluating the condition. Within a branch it can use the truth value of a
-supported enclosing comparison to prove that a nested branch is unreachable,
-a divisor is nonzero, or an index of a homogeneous fixed tuple is within
-Python's positive or negative bounds. If only one branch falls through, its
-comparison also applies to later statements in the same block. Unsupported
-expressions and inconclusive proofs retain the ordinary static result.
+A proved `if` condition can remove the effects of the unreachable branch.
+Efct still checks both branches and retains the effects of the condition.
+Within a branch, a conditional expression, or a later short-circuit operand,
+Efct can use the appropriate condition facts to prove a divisor nonzero or
+an index of a homogeneous fixed tuple in bounds. An `if` condition also
+applies to later statements in the same block when only one branch can
+fall through. Index bounds include Python's negative indices.
 
 ```python
 from efct import pure
 
 @pure()
-def calculate(x: int) -> int:
-    if x + 1 <= x:
+def calculate(x: int, y: int) -> int:
+    if x < y and y <= x:
         print("unreachable")
     return x * 2
 
 @pure()
 def safe_divide(x: int, divisor: int) -> int:
-    if divisor == 0:
-        return 0
-    return x // divisor
+    return x // divisor if divisor != 0 else 0
 
 @pure()
 def lookup(x: int, i: int) -> int:
-    if i >= -2:
-        if i < 2:
-            return (x, 5)[i]
+    if -2 <= i < 2:
+        return (x, 5)[i]
     return 0
+
+@pure()
+def positive_scale(value: int, offset: int) -> int:
+    return value // (offset * offset + 1)
 ```
 
 ## Build and test
@@ -69,22 +70,23 @@ running the same tests. `EFCT_TEST_LEAN` only sets the tests' expectations.
 
 ## Proof checking and trust
 
-Each request carries one typed integer obligation and its lexical hypotheses.
-The Lean kernel checks a theorem proving one of two universally quantified
-alternatives. A fixed Lean audit checks the theorem's target and proof
-constructor and permits only `propext` and `Quot.sound` in the transitive axiom
-set. A separate process handles each request. Efct clears its environment,
-limits its output and wall time, and passes Lean thread, memory and heartbeat
-limits. It deduplicates obligations within one module analysis and caps the
-number of requests and time spent on proofs. An unavailable executable, invalid
-proof, subprocess failure or exhausted budget falls back to the Rust analyzer.
+The versioned JSON request carries the source SHA-256, the function and
+expression spans, parameter slots, scoped hypotheses, and the typed goal.
+Lean decodes the request and builds the two universally quantified
+propositions for proving or refuting the goal. Its kernel checks the proof.
+The fixed audit checks the theorem against the decoded request and permits
+only `propext` and `Quot.sound` in its transitive axiom set. A separate
+inconclusive result authorizes no refinement.
 
-Efct trusts the configured Lean installation and its imports, the Rust
-translation, the existing runtime contracts, and the host. The subprocess uses
-the host's ordinary process permissions. Keep the entire Lean installation
-immutable and outside directories writable by Python projects under
-verification. The experimental build has no production sandbox, runtime
-toolchain-integrity manifest or portable proof receipts. Existing certificates
-bind source and runtime dependencies, with Lean proof provenance outside their
-public format. Broader Python semantics and ECMAScript have their own modeling
-requirements.
+Rust matches each structured reply to the exact request SHA-256 and the
+pinned Lean revision. Efct bounds each subprocess's output, wall time,
+thread count, memory and heartbeats, clears its environment, and reuses
+results for identical requests during module analysis. Unsupported
+expressions, inconclusive proofs and subprocess failures use the
+conservative static result.
+
+The configured Lean installation and imports, source-to-obligation
+translation, existing runtime contracts, and host are trusted. Keep the Lean
+installation immutable and operator-controlled. Production process
+isolation, runtime integrity verification of the entire Lean installation,
+and portable proof provenance in public certificates are M3 work.

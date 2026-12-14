@@ -60,6 +60,7 @@ pub struct ConstantDefinition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     pub id: FunctionId,
+    pub source_sha256: String,
     pub kind: FunctionKind,
     pub name: String,
     pub declaration: FunctionDeclaration,

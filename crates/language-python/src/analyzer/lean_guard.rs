@@ -1,12 +1,20 @@
 //! Proof obligations over immutable, exact Python integer parameters.
 mod compiler;
+mod protocol;
+
+pub(super) use protocol::Predicate;
+use protocol::{
+    Arithmetic, Assumption, CheckedReply, Goal, Integer, Obligation, Outcome, Relation, Request,
+    VERSION,
+};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Display, Write};
 use std::time::{Duration, Instant};
 
-use efct_protocol::{BinaryOperator, ComparisonOperator, ConstantValue, UnaryOperator};
+use efct_protocol::{
+    BinaryOperator, BooleanOperator, ComparisonOperator, ConstantValue, UnaryOperator,
+};
 
 use crate::hir::{Expression, Function};
 use crate::types::Type;
@@ -23,35 +31,45 @@ const MAX_TERM_NODES: usize = 64;
 
 #[derive(Default)]
 pub(super) struct ProofCache {
-    outcomes: RefCell<BTreeMap<String, StaticBoolean>>,
+    outcomes: RefCell<BTreeMap<String, Option<CheckedReply>>>,
     elapsed: Cell<Duration>,
 }
 
 impl ProofCache {
-    fn check(&self, script: String) -> StaticBoolean {
-        let Some(bin) = LEAN_BIN else {
+    fn check(&self, obligation: &Obligation<'_>) -> StaticBoolean {
+        let Some((bin, request)) = LEAN_BIN.zip(Request::new(obligation)) else {
             return StaticBoolean::Unknown;
         };
         let mut cache = self.outcomes.borrow_mut();
-        if let Some(&result) = cache.get(&script) {
-            return result;
+        if let Some(result) = cache.get(&request.sha256) {
+            return truth(result.as_ref());
         }
         let elapsed = self.elapsed.get();
         if cache.len() >= MAX_PROOFS || elapsed >= MAX_MODULE_PROOF_TIME {
             return StaticBoolean::Unknown;
         }
         let started = Instant::now();
-        let result = compiler::check(bin, &script, MAX_MODULE_PROOF_TIME - elapsed);
+        let reply = compiler::check(bin, &request, MAX_MODULE_PROOF_TIME - elapsed);
         self.elapsed.set(elapsed.saturating_add(started.elapsed()));
-        cache.insert(script, result);
+        let result = truth(reply.as_ref());
+        cache.insert(request.sha256, reply);
         result
+    }
+}
+
+fn truth(reply: Option<&CheckedReply>) -> StaticBoolean {
+    match reply.map(|reply| reply.outcome) {
+        Some(Outcome::ProvedTrue) => StaticBoolean::True,
+        Some(Outcome::ProvedFalse) => StaticBoolean::False,
+        Some(Outcome::Unknown) | None => StaticBoolean::Unknown,
     }
 }
 
 pub(super) struct ProofContext<'a> {
     cache: &'a ProofCache,
+    function: &'a Function,
     parameters: BTreeMap<&'a str, usize>,
-    assumptions: Vec<(Predicate, bool)>,
+    assumptions: Vec<Assumption>,
 }
 
 impl<'a> ProofContext<'a> {
@@ -77,6 +95,7 @@ impl<'a> ProofContext<'a> {
         }
         Self {
             cache,
+            function,
             parameters,
             assumptions: Vec::new(),
         }
@@ -84,66 +103,91 @@ impl<'a> ProofContext<'a> {
 
     pub(super) fn guard(&self, expression: &Expression) -> Option<Predicate> {
         LEAN_BIN?;
-        let Expression::Compare {
-            left,
-            operators,
-            comparators,
-            ..
-        } = expression
-        else {
-            return None;
-        };
-        let ([operator], [right]) = (operators.as_slice(), comparators.as_slice()) else {
-            return None;
-        };
-        let relation = match operator {
-            ComparisonOperator::Equal => Relation::Equal,
-            ComparisonOperator::NotEqual => Relation::NotEqual,
-            ComparisonOperator::Less => Relation::Less,
-            ComparisonOperator::LessEqual => Relation::LessEqual,
-            ComparisonOperator::Greater => Relation::Greater,
-            ComparisonOperator::GreaterEqual => Relation::GreaterEqual,
-            _ => return None,
-        };
         let mut budget = MAX_TERM_NODES;
-        Some(Predicate(Goal::Compare(
-            self.integer(left, 0, &mut budget)?,
-            relation,
-            self.integer(right, 0, &mut budget)?,
-        )))
+        Some(Predicate {
+            span: expression.span(),
+            goal: self.boolean(expression, 0, &mut budget)?,
+        })
+    }
+
+    fn boolean(&self, expression: &Expression, depth: usize, budget: &mut usize) -> Option<Goal> {
+        consume_node(depth, budget)?;
+        match expression {
+            Expression::Compare {
+                left,
+                operators,
+                comparators,
+                ..
+            } => {
+                if operators.len() != comparators.len() || operators.is_empty() {
+                    return None;
+                }
+                let mut left = self.integer(left, depth + 1, budget)?;
+                let mut comparisons = Vec::new();
+                for (relation, right) in operators.iter().zip(comparators) {
+                    let relation = match relation {
+                        ComparisonOperator::Equal => Relation::Equal,
+                        ComparisonOperator::NotEqual => Relation::NotEqual,
+                        ComparisonOperator::Less => Relation::Less,
+                        ComparisonOperator::LessEqual => Relation::LessEqual,
+                        ComparisonOperator::Greater => Relation::Greater,
+                        ComparisonOperator::GreaterEqual => Relation::GreaterEqual,
+                        _ => return None,
+                    };
+                    let right = self.integer(right, depth + 1, budget)?;
+                    comparisons.push(Goal::Compare(left, relation, right.clone()));
+                    left = right;
+                }
+                join_goals(comparisons, Goal::And)
+            }
+            Expression::Boolean {
+                operator, values, ..
+            } => {
+                let join: fn(Box<Goal>, Box<Goal>) -> Goal = match operator {
+                    BooleanOperator::And => Goal::And,
+                    BooleanOperator::Or => Goal::Or,
+                    _ => return None,
+                };
+                let goals = values
+                    .iter()
+                    .map(|value| self.boolean(value, depth + 1, budget))
+                    .collect::<Option<Vec<_>>>()?;
+                join_goals(goals, join)
+            }
+            Expression::Unary {
+                operator: UnaryOperator::Not,
+                operand,
+                ..
+            } => Some(Goal::Not(Box::new(self.boolean(
+                operand,
+                depth + 1,
+                budget,
+            )?))),
+            Expression::Constant {
+                value: ConstantValue::Bool(value),
+                ..
+            } => Some(Goal::Constant(*value)),
+            _ => None,
+        }
     }
 
     pub(super) fn prove(&self, predicate: &Predicate) -> StaticBoolean {
-        if self.assumptions.is_empty() && predicate.0.varies_for_unconstrained_parameters() {
+        if self.assumptions.is_empty() && predicate.goal.varies_for_unconstrained_parameters() {
             return StaticBoolean::Unknown;
         }
-        let mut parameters = BTreeSet::new();
-        predicate.0.parameters(&mut parameters);
-        for (assumption, _) in &self.assumptions {
-            assumption.0.parameters(&mut parameters);
+        let mut symbols = BTreeSet::new();
+        predicate.goal.symbols(&mut symbols);
+        for assumption in &self.assumptions {
+            assumption.predicate.goal.symbols(&mut symbols);
         }
-        let mut prefix = String::new();
-        if !parameters.is_empty() {
-            prefix.push('∀');
-            for index in parameters {
-                write!(prefix, " (v{index} : Int)").expect("writing to a String cannot fail");
-            }
-            prefix.push_str(", ");
-        }
-        for (assumption, is_true) in &self.assumptions {
-            let negation = if *is_true { "" } else { "¬ " };
-            write!(prefix, "{negation}({}) → ", assumption.0)
-                .expect("writing to a String cannot fail");
-        }
-        // Prove the two bounds separately so omega emits a constructive conjunction.
-        let tactic = match &predicate.0 {
-            Goal::TupleBounds(..) => "constructor <;> omega",
-            Goal::Compare(..) => "omega",
-        };
-        self.cache.check(format!(
-            "def efct_expected : Prop := ({prefix}({0})) ∨ ({prefix}¬ ({0}))\ntheorem efct_guard : efct_expected := by\n  first\n  | left; intros; {tactic}\n  | right; intros; omega\n",
-            predicate.0,
-        ))
+        self.cache.check(&Obligation {
+            version: VERSION,
+            source_sha256: &self.function.source_sha256,
+            function_span: self.function.span,
+            symbols: &symbols.into_iter().collect::<Vec<_>>(),
+            assumptions: &self.assumptions,
+            target: predicate,
+        })
     }
 
     pub(super) fn depth(&self) -> usize {
@@ -155,7 +199,10 @@ impl<'a> ProofContext<'a> {
         if previous_len < MAX_ASSUMPTIONS
             && let Some(predicate) = predicate
         {
-            self.assumptions.push((predicate.clone(), is_true));
+            self.assumptions.push(Assumption {
+                predicate: predicate.clone(),
+                is_true,
+            });
         }
         previous_len
     }
@@ -180,7 +227,12 @@ impl<'a> ProofContext<'a> {
         }
         let mut budget = MAX_TERM_NODES;
         self.integer(expression, 0, &mut budget)
-            .is_some_and(|term| self.prove(&Predicate(goal(term))) == StaticBoolean::True)
+            .is_some_and(|term| {
+                self.prove(&Predicate {
+                    span: expression.span(),
+                    goal: goal(term),
+                }) == StaticBoolean::True
+            })
     }
 
     fn integer(
@@ -189,10 +241,7 @@ impl<'a> ProofContext<'a> {
         depth: usize,
         budget: &mut usize,
     ) -> Option<Integer> {
-        if depth >= MAX_TERM_DEPTH {
-            return None;
-        }
-        *budget = budget.checked_sub(1)?;
+        consume_node(depth, budget)?;
         match expression {
             Expression::Name { identifier, .. } => self
                 .parameters
@@ -242,122 +291,16 @@ impl<'a> ProofContext<'a> {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Predicate(Goal);
-
-#[derive(Clone)]
-enum Goal {
-    Compare(Integer, Relation, Integer),
-    TupleBounds(Integer, usize),
-}
-
-impl Goal {
-    fn varies_for_unconstrained_parameters(&self) -> bool {
-        match self {
-            Self::Compare(Integer::Parameter(left), _, Integer::Parameter(right)) => left != right,
-            Self::Compare(Integer::Parameter(_), _, Integer::Literal(_))
-            | Self::Compare(Integer::Literal(_), _, Integer::Parameter(_))
-            | Self::TupleBounds(Integer::Parameter(_), _) => true,
-            _ => false,
-        }
+fn consume_node(depth: usize, budget: &mut usize) -> Option<()> {
+    if depth >= MAX_TERM_DEPTH {
+        return None;
     }
-
-    fn parameters(&self, names: &mut BTreeSet<usize>) {
-        match self {
-            Self::Compare(left, _, right) => {
-                left.parameters(names);
-                right.parameters(names);
-            }
-            Self::TupleBounds(index, _) => index.parameters(names),
-        }
-    }
+    *budget = budget.checked_sub(1)?;
+    Some(())
 }
 
-impl Display for Goal {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Compare(left, relation, right) => write!(formatter, "{left} {relation} {right}"),
-            Self::TupleBounds(index, len) => {
-                write!(
-                    formatter,
-                    "-({len} : Int) ≤ {index} ∧ {index} < ({len} : Int)"
-                )
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
-enum Integer {
-    Parameter(usize),
-    Literal(String),
-    Negate(Box<Self>),
-    Binary(Box<Self>, Arithmetic, Box<Self>),
-}
-
-impl Integer {
-    fn parameters(&self, names: &mut BTreeSet<usize>) {
-        match self {
-            Self::Parameter(index) => {
-                names.insert(*index);
-            }
-            Self::Literal(_) => {}
-            Self::Negate(operand) => operand.parameters(names),
-            Self::Binary(left, _, right) => {
-                left.parameters(names);
-                right.parameters(names);
-            }
-        }
-    }
-}
-
-impl Display for Integer {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Parameter(index) => write!(formatter, "v{index}"),
-            Self::Literal(value) => write!(formatter, "({value} : Int)"),
-            Self::Negate(operand) => write!(formatter, "(-{operand})"),
-            Self::Binary(left, operator, right) => write!(formatter, "({left} {operator} {right})"),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Arithmetic {
-    Add,
-    Subtract,
-    Multiply,
-}
-
-impl Display for Arithmetic {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Add => "+",
-            Self::Subtract => "-",
-            Self::Multiply => "*",
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Relation {
-    Equal,
-    NotEqual,
-    Less,
-    LessEqual,
-    Greater,
-    GreaterEqual,
-}
-
-impl Display for Relation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Equal => "=",
-            Self::NotEqual => "≠",
-            Self::Less => "<",
-            Self::LessEqual => "≤",
-            Self::Greater => ">",
-            Self::GreaterEqual => "≥",
-        })
-    }
+fn join_goals(goals: Vec<Goal>, join: fn(Box<Goal>, Box<Goal>) -> Goal) -> Option<Goal> {
+    let mut goals = goals.into_iter().rev();
+    let last = goals.next()?;
+    Some(goals.fold(last, |right, left| join(Box::new(left), Box::new(right))))
 }

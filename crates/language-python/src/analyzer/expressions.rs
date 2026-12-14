@@ -231,38 +231,10 @@ impl FunctionAnalyzer<'_> {
                 values,
                 span,
             } => {
-                if !matches!(operator, BooleanOperator::And | BooleanOperator::Or) {
-                    self.error("P1401", *span, "Unknown boolean operator");
-                    return None;
-                }
-                let mut effects = EffectFormula::new();
-                for (index, value) in values.iter().enumerate() {
-                    let result = self.expression(value)?;
-                    let result_never = result.is_never();
-                    effects.extend(result.effects);
-                    if result_never {
-                        return Some(if index == 0 {
-                            TypedExpression::never(effects)
-                        } else {
-                            TypedExpression {
-                                value_type: Type::Bool,
-                                effects,
-                            }
-                        });
-                    }
-                    if result.value_type != Type::Bool {
-                        self.error(
-                            "P1104",
-                            value.span(),
-                            "Boolean operations require exact bool values",
-                        );
-                        return None;
-                    }
-                }
-                Some(TypedExpression {
-                    value_type: Type::Bool,
-                    effects,
-                })
+                let assumptions = self.lean.depth();
+                let result = self.boolean_expression(*operator, values, *span);
+                self.lean.restore(assumptions);
+                result
             }
             Expression::Compare {
                 left,
@@ -345,11 +317,11 @@ impl FunctionAnalyzer<'_> {
                 else_value,
                 span,
             } => {
-                let condition = self.expression(condition)?;
-                if condition.is_never() {
-                    return Some(condition);
+                let evaluated = self.expression(condition)?;
+                if evaluated.is_never() {
+                    return Some(evaluated);
                 }
-                if condition.value_type != Type::Bool {
+                if evaluated.value_type != Type::Bool {
                     self.error(
                         "P1104",
                         *span,
@@ -357,8 +329,9 @@ impl FunctionAnalyzer<'_> {
                     );
                     return None;
                 }
-                let then_value = self.expression(then_value)?;
-                let else_value = self.expression(else_value)?;
+                let predicate = self.lean.guard(condition);
+                let then_value = self.expression_under(then_value, predicate.as_ref(), true)?;
+                let else_value = self.expression_under(else_value, predicate.as_ref(), false)?;
                 let value_type = match (&then_value.value_type, &else_value.value_type) {
                     (Type::Never, Type::Never) => Type::Never,
                     (Type::Never, value_type) | (value_type, Type::Never) => value_type.clone(),
@@ -372,7 +345,7 @@ impl FunctionAnalyzer<'_> {
                         return None;
                     }
                 };
-                let mut effects = condition.effects;
+                let mut effects = evaluated.effects;
                 effects.extend(then_value.effects);
                 effects.extend(else_value.effects);
                 Some(TypedExpression {
@@ -522,6 +495,62 @@ impl FunctionAnalyzer<'_> {
                 })
             }
         }
+    }
+
+    fn boolean_expression(
+        &mut self,
+        operator: BooleanOperator,
+        values: &[Expression],
+        span: SourceSpan,
+    ) -> Option<TypedExpression> {
+        if !matches!(operator, BooleanOperator::And | BooleanOperator::Or) {
+            self.error("P1401", span, "Unknown boolean operator");
+            return None;
+        }
+        let mut effects = EffectFormula::new();
+        for (index, value) in values.iter().enumerate() {
+            let result = self.expression(value)?;
+            let result_never = result.is_never();
+            effects.extend(result.effects);
+            if result_never {
+                return Some(if index == 0 {
+                    TypedExpression::never(effects)
+                } else {
+                    TypedExpression {
+                        value_type: Type::Bool,
+                        effects,
+                    }
+                });
+            }
+            if result.value_type != Type::Bool {
+                self.error(
+                    "P1104",
+                    value.span(),
+                    "Boolean operations require exact bool values",
+                );
+                return None;
+            }
+            // Reaching the next operand fixes the truth of this operand.
+            let predicate = self.lean.guard(value);
+            self.lean
+                .push(predicate.as_ref(), operator == BooleanOperator::And);
+        }
+        Some(TypedExpression {
+            value_type: Type::Bool,
+            effects,
+        })
+    }
+
+    fn expression_under(
+        &mut self,
+        expression: &Expression,
+        predicate: Option<&super::lean_guard::Predicate>,
+        is_true: bool,
+    ) -> Option<TypedExpression> {
+        let assumptions = self.lean.push(predicate, is_true);
+        let result = self.expression(expression);
+        self.lean.restore(assumptions);
+        result
     }
 
     pub(super) fn binary_type(

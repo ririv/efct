@@ -13,3 +13,5 @@ efct-model.workspace = true
 efct-protocol.workspace = true
 efct-project.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

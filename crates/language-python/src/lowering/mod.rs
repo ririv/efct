@@ -94,6 +94,7 @@ pub fn lower(envelope: ProtocolEnvelope) -> Result<Module, Vec<Diagnostic>> {
         body.append(&mut initializer_body);
         module.functions.push(Function {
             id: FunctionId(module.functions.len()),
+            source_sha256: module.source_sha256.clone(),
             kind: FunctionKind::ModuleInitializer,
             name: MODULE_INITIALIZER_NAME.to_owned(),
             declaration,
@@ -266,6 +267,7 @@ impl LoweringContext {
                 let id = FunctionId(module.functions.len());
                 module.functions.push(Function {
                     id,
+                    source_sha256: module.source_sha256.clone(),
                     kind: FunctionKind::Declared,
                     name,
                     declaration,

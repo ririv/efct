@@ -1,48 +1,67 @@
 use std::time::Duration;
 
-use super::StaticBoolean;
+use super::protocol::{CheckedReply, Request};
 
 #[cfg(unix)]
-const PRELUDE: &str = "import Lean.Elab.BuiltinCommand\nimport Lean.Elab.Tactic.Omega\nimport Lean.Util.CollectAxioms\nset_option warningAsError true\nset_option Elab.async false\nset_option maxHeartbeats 100000\n";
+const CHECKER: &str = include_str!("checker.lean");
 
 #[cfg(unix)]
-const AUDIT: &str = include_str!("audit.lean");
+const PROOF: &str = "
+theorem efct_guard : efct_expected := by
+  first
+  | left; intros; efct_arithmetic
+  | right; left; intros; efct_arithmetic
+  | right; right; exact True.intro
+";
 
 #[cfg(unix)]
-pub(super) fn check(bin: &str, theorem: &str, remaining: Duration) -> StaticBoolean {
+pub(super) fn check(bin: &str, request: &Request, remaining: Duration) -> Option<CheckedReply> {
+    let payload = lean_literal(request)?;
+    let source = format!("def efct_expected : Prop := efct_obligation {payload}\n{PROOF}");
+    audit(bin, request, &payload, &source, remaining)
+}
+
+#[cfg(unix)]
+fn lean_literal(request: &Request) -> Option<String> {
+    // The raw literal is the sole interpolation point for request data. Its
+    // delimiter cannot occur in a serialized request accepted here.
+    (request.payload.len() <= 8192 && !request.payload.contains('#'))
+        .then(|| format!("r#\"{}\"#", request.payload))
+}
+
+#[cfg(unix)]
+fn audit(
+    bin: &str,
+    request: &Request,
+    payload: &str,
+    theorem: &str,
+    remaining: Duration,
+) -> Option<CheckedReply> {
     use std::path::Path;
     use std::process::Command;
 
     let bin = Path::new(bin);
-    let Some(directory) = bin.parent().filter(|_| bin.is_absolute() && bin.is_file()) else {
-        return StaticBoolean::Unknown;
-    };
-    if PRELUDE.len() + theorem.len() + AUDIT.len() > 8192 {
-        return StaticBoolean::Unknown;
-    }
-
+    let directory = bin
+        .parent()
+        .filter(|_| bin.is_absolute() && bin.is_file())?;
     let mut command = Command::new(bin);
     command
         .args(["--stdin", "-j", "1", "-M", "2048"])
         .current_dir(directory)
         .env_clear();
-    let source = format!("{PRELUDE}{theorem}{AUDIT}");
-    match unix::exchange(
+    let digest = &request.sha256;
+    let source = format!("{CHECKER}\n{theorem}\nefct_audit {payload} \"{digest}\"\n");
+    let reply = unix::exchange(
         command,
         source.as_bytes(),
         remaining.min(Duration::from_secs(5)),
-    )
-    .as_deref()
-    {
-        Some(b"efct-lean-v1:true\n") => StaticBoolean::True,
-        Some(b"efct-lean-v1:false\n") => StaticBoolean::False,
-        _ => StaticBoolean::Unknown,
-    }
+    )?;
+    request.decode_reply(&reply)
 }
 
 #[cfg(not(unix))]
-pub(super) fn check(_bin: &str, _theorem: &str, _remaining: Duration) -> StaticBoolean {
-    StaticBoolean::Unknown
+pub(super) fn check(_bin: &str, _request: &Request, _remaining: Duration) -> Option<CheckedReply> {
+    None
 }
 
 #[cfg(unix)]
@@ -54,7 +73,7 @@ mod unix {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    const MAX_OUTPUT_BYTES: usize = 128;
+    const MAX_OUTPUT_BYTES: usize = 256;
 
     pub(super) fn exchange(
         mut command: Command,
@@ -153,7 +172,7 @@ mod unix {
                 Some(b"ok".to_vec())
             );
             assert_eq!(test("printf ok; exit 1", b"", normal), None);
-            assert_eq!(test("printf '%0129d' 0", b"", normal), None);
+            assert_eq!(test("printf '%0257d' 0", b"", normal), None);
             // A child that never reads must not block the parent writing its input.
             assert_eq!(
                 test("exec sleep 5", &[0; 1024 * 1024], Duration::from_millis(50)),
@@ -167,54 +186,72 @@ mod unix {
 mod tests {
     use super::*;
     use crate::analyzer::lean_guard::LEAN_BIN;
+    use crate::analyzer::lean_guard::protocol::{Goal, Obligation, Outcome, Predicate, VERSION};
+    use efct_protocol::SourceSpan;
+
+    fn request(goal: Goal) -> Request {
+        let span = SourceSpan {
+            start_line: 1,
+            start_utf8_byte: 0,
+            end_line: 1,
+            end_utf8_byte: 1,
+        };
+        Request::new(&Obligation {
+            version: VERSION,
+            source_sha256: &"1".repeat(64),
+            function_span: span,
+            symbols: &[],
+            assumptions: &[],
+            target: &Predicate { span, goal },
+        })
+        .unwrap()
+    }
 
     #[test]
-    fn rejects_invalid_compiler_paths() {
-        assert_eq!(
-            check("lean", "", Duration::from_secs(5)),
-            StaticBoolean::Unknown
-        );
-        assert_eq!(
-            check("/dev/null/lean", "", Duration::from_secs(5)),
-            StaticBoolean::Unknown
+    fn rejects_invalid_compiler_paths_and_literal_delimiters() {
+        let request = request(Goal::Constant(true));
+        assert!(check("lean", &request, Duration::from_secs(5)).is_none());
+        assert!(check("/dev/null/lean", &request, Duration::from_secs(5)).is_none());
+        assert!(
+            lean_literal(&Request {
+                payload: "\"#".to_owned(),
+                sha256: request.sha256,
+            })
+            .is_none()
         );
     }
 
     #[test]
-    fn real_lean_checks_the_goal_and_transitive_axioms() {
+    fn real_lean_checks_the_decoded_goal_and_transitive_axioms() {
         let Some(bin) = LEAN_BIN else {
             return;
         };
-        let prove = |target, proof| {
-            let theorem = format!(
-                "def efct_expected : Prop := {target}\ntheorem efct_guard : efct_expected := {proof}\n"
-            );
-            check(bin, &theorem, Duration::from_secs(5))
-        };
+        let limit = Duration::from_secs(5);
+        let good = request(Goal::Constant(true));
+        let negative = request(Goal::Constant(false));
         assert_eq!(
-            prove(
-                "(∀ x : Int, x + 1 > x) ∨ (∀ x : Int, ¬ (x + 1 > x))",
-                "by left; intros; omega",
-            ),
-            StaticBoolean::True,
+            check(bin, &good, limit).map(|reply| reply.outcome),
+            Some(Outcome::ProvedTrue)
         );
         assert_eq!(
-            prove("False ∨ True", "by right; trivial"),
-            StaticBoolean::False,
+            check(bin, &negative, limit).map(|reply| reply.outcome),
+            Some(Outcome::ProvedFalse)
         );
-        assert_eq!(
-            prove("False ∨ False", "by left; omega"),
-            StaticBoolean::Unknown,
+
+        let payload = lean_literal(&negative).unwrap();
+        let wrong_goal = "
+def efct_expected : Prop := True ∨ False ∨ True
+theorem efct_guard : efct_expected := Or.inl True.intro
+";
+        assert!(audit(bin, &negative, &payload, wrong_goal, limit).is_none());
+
+        let forged = format!(
+            "
+def efct_expected : Prop := efct_obligation {payload}
+axiom supplied : False
+theorem efct_guard : efct_expected := Or.inl supplied
+"
         );
-        let unapproved_axiom = "axiom efct_unapproved : False\ndef efct_expected : Prop := False ∨ False\ntheorem efct_guard : efct_expected := Or.inl efct_unapproved\n";
-        assert_eq!(
-            check(bin, unapproved_axiom, Duration::from_secs(5)),
-            StaticBoolean::Unknown,
-        );
-        let wrong_goal = "def efct_expected : Prop := False ∨ False\ntheorem efct_guard : True ∨ False := Or.inl True.intro\n";
-        assert_eq!(
-            check(bin, wrong_goal, Duration::from_secs(5)),
-            StaticBoolean::Unknown,
-        );
+        assert!(audit(bin, &negative, &payload, &forged, limit).is_none());
     }
 }
