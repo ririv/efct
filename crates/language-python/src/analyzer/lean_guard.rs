@@ -14,7 +14,7 @@ use crate::types::Type;
 use super::typing::StaticBoolean;
 
 const LEAN_BIN: Option<&str> = option_env!("EFCT_EXPERIMENTAL_LEAN_BIN");
-const MAX_SCRIPT_BYTES: usize = 512;
+const MAX_SCRIPT_BYTES: usize = 2048;
 const MAX_DEPTH: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -139,7 +139,7 @@ fn check(bin: &Path, binders: &str, proposition: &str) -> bool {
         return false;
     };
     let script = format!(
-        "import Lean\nset_option warningAsError true\nset_option maxHeartbeats 100000\n theorem efct_guard{binders} : {proposition} := by omega\n#print axioms efct_guard\n"
+        "import Lean\nset_option warningAsError true\nset_option maxHeartbeats 100000\ntheorem efct_guard{binders} : {proposition} := by omega\n#print axioms efct_guard\n"
     );
     if script.len() > MAX_SCRIPT_BYTES {
         return false;
@@ -172,7 +172,8 @@ fn check(bin: &Path, binders: &str, proposition: &str) -> bool {
                     return false;
                 };
                 let mut output = String::new();
-                return stdout.take(4096).read_to_string(&mut output).is_ok()
+                return stdout.take(4097).read_to_string(&mut output).is_ok()
+                    && output.len() <= 4096
                     && accepted_axioms(&output);
             }
             Ok(Some(_)) => return false,
