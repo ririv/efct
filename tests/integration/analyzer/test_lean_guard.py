@@ -64,6 +64,46 @@ def calculate(x: int, y: int) -> int:
             "    if y >= -2:\n        if y < 2:\n            return (x, 5)[y]\n    return 0",
             "IndexError",
         ),
+        pytest.param(
+            '    if x < y and y <= x:\n        print("unreachable")\n    return x',
+            "undeclared effect console",
+            id="contradictory-compound-guard",
+        ),
+        pytest.param(
+            "    if -2 <= y < 2:\n        return (x, 5)[y]\n    return 0",
+            "IndexError",
+            id="chained-signed-tuple-bounds",
+        ),
+        pytest.param(
+            "    if y < 0 or y >= 2:\n        return 0\n    return (x, 5)[y]",
+            "IndexError",
+            id="reject-out-of-range-before-indexing",
+        ),
+        pytest.param(
+            "    return x // y if not y == 0 else 0",
+            "ZeroDivisionError",
+            id="guarded-conditional-division",
+        ),
+        pytest.param(
+            "    if y != 0 and x // y > 100:\n        return 1\n    return 0",
+            "ZeroDivisionError",
+            id="short-circuit-and",
+        ),
+        pytest.param(
+            "    if y == 0 or x % y == 0:\n        return 1\n    return 0",
+            "ZeroDivisionError",
+            id="short-circuit-or",
+        ),
+        pytest.param(
+            "    return x // (y * y + 1)",
+            "ZeroDivisionError",
+            id="positive-square-offset",
+        ),
+        pytest.param(
+            '    if y * y < 0:\n        print("unreachable")\n    return x',
+            "undeclared effect console",
+            id="nonnegative-square",
+        ),
     ],
 )
 def test_proofs_refine_the_same_sources_only_when_enabled(body: str, diagnostic: str) -> None:
@@ -86,6 +126,46 @@ def test_proofs_refine_the_same_sources_only_when_enabled(body: str, diagnostic:
         ("    if y <= 2:\n        return (x, 5)[y]\n    return 0", "IndexError"),
         ('    z: int\n    if z + 1 <= z:\n        print("possible")\n    return x', "undeclared effect console"),
         ("    assert x + 1 > x\n    return x", "AssertionError"),
+        pytest.param(
+            '    if x < y and y >= x:\n        print("reachable")\n    return x',
+            "undeclared effect console",
+            id="satisfiable-compound-guard",
+        ),
+        pytest.param(
+            "    if -2 <= y <= 2:\n        return (x, 5)[y]\n    return 0",
+            "IndexError",
+            id="chained-right-endpoint-is-out-of-bounds",
+        ),
+        pytest.param(
+            "    if y < 0 and y >= 2:\n        return 0\n    return (x, 5)[y]",
+            "IndexError",
+            id="out-of-range-rejection-never-runs",
+        ),
+        pytest.param(
+            "    return x // y if y == 0 else 0",
+            "ZeroDivisionError",
+            id="conditional-division-with-zero",
+        ),
+        pytest.param(
+            "    if y != 0 or x // y > 100:\n        return 1\n    return 0",
+            "ZeroDivisionError",
+            id="or-evaluates-divisor-at-zero",
+        ),
+        pytest.param(
+            "    if y == 0 and x % y == 0:\n        return 1\n    return 0",
+            "ZeroDivisionError",
+            id="and-evaluates-divisor-at-zero",
+        ),
+        pytest.param(
+            "    return x // (y * y - 1)",
+            "ZeroDivisionError",
+            id="square-offset-can-be-zero",
+        ),
+        pytest.param(
+            '    if y * y <= 0:\n        print("reachable at zero")\n    return x',
+            "undeclared effect console",
+            id="square-can-equal-zero",
+        ),
     ],
 )
 def test_lean_does_not_discard_reachable_or_unmodeled_behavior(body: str, diagnostic: str) -> None:
@@ -152,3 +232,36 @@ for invalid in (True, IntSubclass(1)):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
+
+
+@pytest.mark.skipif(not LEAN_ENABLED, reason="requires the Lean-enabled extension")
+def test_compound_integer_proofs_at_runtime(tmp_path: Path) -> None:
+    source = """from efct import pure
+
+@pure()
+def score(value: int, index: int) -> int:
+    if -2 <= index < 2 and value != 0:
+        return (8, 9)[index] // value
+    return 0
+"""
+    (tmp_path / "guarded_score.py").write_text(source, encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """from guarded_score import score
+assert score(2, -2) == 4
+assert score(-2, -1) == -5
+assert score(2, 1) == 4
+assert score(0, 0) == 0
+assert score(2, 2) == 0
+assert score(2, -(10**60)) == 0
+""",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

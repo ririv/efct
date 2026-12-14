@@ -1,7 +1,7 @@
 # Lean backend development handoff
 
 > Historical handoff for the original prototype. For the implementation and
-> current test instructions in PR #1, see [Experimental Lean backend for
+> current test instructions through M2, see [Experimental Lean backend for
 > Python](experimental-lean-backend.md).
 
 > Status: experimental / uncompiled at handoff. This is a work order for the
