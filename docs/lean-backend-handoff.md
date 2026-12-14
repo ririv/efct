@@ -4,6 +4,23 @@
 > next developer or coding agent with a real Rust, CPython and Lean environment.
 > It is not a certification of the current implementation.
 
+## Read this first — agreed architecture and immediate assignment
+
+This is the self-contained handoff for a new session. It supersedes earlier
+architecture sketches that suggested inventing a new general-purpose IR.
+The owner wants the next session to continue implementation, not simply
+produce another proposal. Preserve existing working code and validation
+guarantees; run and repair the prototype before generalizing it.
+
+**Agreed direction:** reuse Efct's existing CPython AST frontend, protocol
+AST, Python HIR, effect model, Rust analysis and runtime contracts. Introduce
+Lean 4 directly as an additional proof/verification backend. Start with
+targeted obligations; progressively give Lean a typed view of existing HIR
+and formalize the supported execution semantics. Do not replace the existing
+IR or create a parallel Python parser. Do not depend on Anneal to analyze
+Python. The detailed architecture, milestone gates and execution brief are
+in sections 9–14 below.
+
 ## 1. Objective and design decisions
 
 Efct currently enforces effect and partial-behavior contracts using a deliberately
@@ -302,7 +319,7 @@ prototype is intentionally narrow. The project's success criterion is a
 larger set of verified programs with the same effect contracts and a
 transparent, auditable trust boundary.
 
-## 9. Suggested starting instruction for the next coding agent
+## 9. Starting instruction for the next coding agent
 
 > Continue the existing Lean backend draft PR in ririv/efct. Read this
 > handoff and repository instructions, establish static-only and real
@@ -312,3 +329,415 @@ transparent, auditable trust boundary.
 > the language subset until the proof-to-effect connection is sound. Report
 > actual commands and results in the PR, and leave it in draft pending
 > soundness review.
+
+
+## 10. Existing program representations — reuse them
+
+The original conversation clarified that HIR is not a proposed new component.
+It is already in the repository. IR is a general term for intermediate
+representation; HIR is the high-level IR. Do not assume Efct already has
+a single executable language-neutral IR covering all languages.
+
+At the prototype's base revision, the Python pipeline is:
+
+```text
+Python source bytes
+    |
+    | encoding detection + SHA-256
+    v
+CPython native parser (Py_CompileStringObject, PyCF_ONLY_AST)
+    |
+    v
+Efct Protocol AST (ProtocolEnvelope / SourceLanguage::Python / ModuleNode)
+    |
+    | lowering
+    v
+Existing Python HIR (Module, Function, Statement, Expression)
+    |
+    v
+Rust analyzer (type resolution, locals, calls, control flow, effects)
+    |
+    v
+Shared effect engine (EffectFormula / FunctionEffects / fixed point)
+    |
+    v
+Diagnostics + runtime plans + certificate / runtime binding
+```
+
+The Python wrapper calls the native frontend; it does not parse source using
+Python's ast.parse. The CPython frontend calls the C API using PyO3 and obtains
+an AST without executing the target program. Preserve this property.
+
+### Where to look
+
+| Existing source | What to reuse |
+| --- | --- |
+| [python/efct/frontend.py](../python/efct/frontend.py) | Source decoding, source digest, native prepared-module/check entrypoints |
+| [crates/frontend-cpython/src/lib.rs](../crates/frontend-cpython/src/lib.rs) | Native CPython parsing and conversion to protocol nodes |
+| [crates/protocol/src/lib.rs](../crates/protocol/src/lib.rs) | Serializable source envelopes, language/runtime identities, Python and ECMAScript nodes |
+| [crates/language-python/src/lowering/mod.rs](../crates/language-python/src/lowering/mod.rs) | Supported-syntax lowering; contract and module interpretation |
+| [crates/language-python/src/hir/mod.rs](../crates/language-python/src/hir/mod.rs) | Existing Python HIR, including FunctionDeclaration and control-flow statements |
+| [crates/language-python/src/lib.rs](../crates/language-python/src/lib.rs) | PreparedModule, check/runtime entrypoints |
+| [crates/language-python/src/analyzer/mod.rs](../crates/language-python/src/analyzer/mod.rs) | AnalysisEnvironment, FunctionAnalyzer, signatures, refinement |
+| [crates/language-python/src/analyzer/statements.rs](../crates/language-python/src/analyzer/statements.rs) | Statement semantics, flow sets, effects, branch and loop handling |
+| [crates/language-python/src/analyzer/expressions.rs](../crates/language-python/src/analyzer/expressions.rs) | Expression types and partial behaviors |
+| [crates/language-python/src/analyzer/calls.rs](../crates/language-python/src/analyzer/calls.rs) | Call analysis, effect propagation and registered behavior |
+| [crates/language-python/src/runtime_plan.rs](../crates/language-python/src/runtime_plan.rs) | Runtime plan generation and certified boundary types |
+| [crates/model/src/lib.rs](../crates/model/src/lib.rs) | Shared model; inspect its submodules for effect definitions |
+| [crates/engine/src/lib.rs](../crates/engine/src/lib.rs) | Effect fixed-point computation, call edges, recursion and effect traces |
+| [crates/language-typescript/src/lib.rs](../crates/language-typescript/src/lib.rs) | Existing ECMAScript verifier, separate language semantics |
+| [crates/core/src/lib.rs](../crates/core/src/lib.rs) | Dispatch by language |
+| [crates/startup-verification-cpython/src/lib.rs](../crates/startup-verification-cpython/src/lib.rs) | Startup and runtime verification entrypoints |
+| [crates/runtime-contract-cpython/src/certificate_view.rs](../crates/runtime-contract-cpython/src/certificate_view.rs) | Certificate view / boundary evidence presentation |
+
+Check the current source and repository history, since these paths describe
+the prototype base, not necessarily future refactors.
+
+For example, the CPython AST for a decorated add function contains
+FunctionDef, decorator_list, arguments and BinOp. In Python HIR, the
+decorator has already become FunctionDeclaration::BoundedPure with an
+empty partial allowlist; the function body is Statement::Return containing
+Expression::Binary. The HIR retains useful structure and source spans.
+
+However, the existing HIR is not a complete formal execution semantics.
+Expression names are not necessarily resolved stable symbol IDs, all
+runtime type refinements are not stored in the HIR itself, and heap/alias
+semantics are deliberately restricted. The shared engine's FunctionEffects
+is an effect summary, not a complete program representation: once control
+flow and expression relationships are reduced to a set of possible effects,
+a prover cannot reconstruct them reliably.
+
+### Rule for any new representation
+
+Do not introduce a new generic IR just because Lean is added. Reuse the
+existing HIR and enrich it only where a concrete proof requires missing
+information. If necessary, derive a narrow typed semantic view from HIR
+(e.g. typed expressions, resolved symbols and control-flow facts) and
+version it. It is not a second source parser or an independently maintained
+copy of the whole language. Preserve source mapping and bind the derived
+representation to the original source snapshot.
+
+If a wire representation is needed for Lean, use a stable schema derived
+from the existing HIR or a deliberately restricted typed fragment. Lean
+may mirror that fragment using inductive types and decode structured data.
+That mirror is a formal model, not an excuse to fork or replace the Rust
+HIR. Avoid an unchecked translation that silently drops unsupported nodes,
+changes evaluation order or invents preconditions. Reject any unmodeled
+construct at the relevant validation boundary. Maintain explicit tests of
+the correspondence between Rust HIR, proof target and actual source.
+
+For ECMAScript, preserve the existing protocol/frontend. Reuse proof
+infrastructure and mathematically equivalent fragments, not Python's
+semantics by assumption. A language-neutral IR is a possible future
+refactoring only if real shared semantics justify it.
+
+## 11. Target dual-backend architecture
+
+```text
+                  Existing Python / TS / JS source frontends
+                                      |
+                      Existing Protocol AST + Python HIR
+                                      |
+                         Typed semantic facts / contracts
+                                      |
+                   +------------------+------------------+
+                   |                                     |
+           Rust static fast path               Lean proof backend
+           current effect analyzer           structured obligations
+                   |                         later: HIR fragment semantics
+                   |                                     |
+                   |                             kernel-checked evidence
+                   +------------------+------------------+
+                                      |
+                Same effect policy / runtime plan / certificate
+                                      |
+                        Verified or conservative rejection
+```
+
+The diagram is the target; the current implementation is only a local
+hook in Python if_statement. It does not have a general HIR-to-Lean
+backend or an independent end-to-end proof path yet.
+
+There are two complementary integration depths:
+
+1. **Near term — obligation discharge.** Rust knows the expression types,
+   effects and execution site. Rust generates a structured mathematical
+   obligation (e.g. branch unreachable, divisor nonzero, index in bounds)
+   before relevant program information is lost. Lean discharges it.
+   Rust applies only the specific proven refinement; existing analysis
+   and effect propagation remain authoritative for everything else.
+2. **Long term — proof-backed semantic verification.** Lean receives a
+   checked/typed representation derived from the existing HIR, defines its
+   operational semantics and produces a theorem that the function's behavior
+   respects its contract. A verified condition generator may be shared by
+   many proof obligations. Rust fast-path rules can eventually be justified
+   against the same formal model. The scope grows incrementally; do not
+   duplicate the whole analyzer just to make a second backend.
+
+A function accepted by the Lean path must meet the same declaration,
+type, runtime identity and trust policy as one accepted by the existing
+path. The backend selector must not imply that two different meanings of
+pure exist. A genuine contract violation cannot be overridden by asking
+another prover. Conversely a conservative overapproximation is not proof
+that a violating execution exists; a correctly bound proof may refine it.
+
+### Responsibilities and expected engineering benefits
+
+| Layer | Responsibility |
+| --- | --- |
+| Existing frontends and HIR | Parse source, preserve evaluation order and syntax, resolve/represent declarations, produce analyzable program data |
+| Rust analysis | Fast checks, scope and type resolution, supported syntax and policy, effect inference, call/exception handling, orchestration |
+| Formal semantics | Define how supported operations execute, what they observe/modify, exceptions and termination; justify any abstraction |
+| Lean backend | Reuse proof tactics, mathematical libraries and checked reasoning rather than adding one Rust special case per expression pattern |
+| Runtime and certificate | Ensure analyzed source, trusted dependencies, runtime identities and inputs match the assumptions under which evidence was obtained |
+
+Lean is a theorem prover, not a ready-made Python effect analyzer.
+The work saved is mainly the repeated implementation and maintenance
+of mathematical inference and proof-checking logic. Python/ECMAScript
+semantics, library contracts, lowering, proof obligation generation and
+runtime binding still have to be engineered and audited. The initial
+cost may be higher; lower marginal cost for new proofs is a hypothesis
+to evaluate, not a measured result or a reason to skip semantic modeling.
+
+### Process boundary and distribution
+
+Start with the current Rust subprocess design; no FFI or Anneal runtime
+dependency is necessary. Later use a versioned structured protocol and,
+if justified by measurement, a persistent Lean worker with independent
+proof checking, controlled environment and bounded resources. A pinned
+Lean package or optional installation may eventually be distributed
+alongside Efct. No untrusted PATH resolution, project-selected executable,
+arbitrary Lean source or silent installation during verification.
+
+Keep ordinary static-only wheels and npm packages lightweight. A future
+backend option or setup command is a proposal, not an existing feature.
+If a user explicitly requires Lean/proof-backed mode, missing toolchain or
+unresolved evidence must be reported clearly; do not silently label a static
+result a Lean proof. Hybrid mode may fall back only to valid static results.
+Document the distinction between verification guarantees and proof provenance.
+
+## 12. Formal target: verify effects, not merely arithmetic
+
+The user's central question is whether Lean can verify external effects.
+It can prove properties of a specified execution model; arithmetic
+reachability is only the first demonstration. Define the behavior being
+verified before broadening the prover.
+
+A possible formal statement (mathematical sketch, not implemented Lean):
+
+```text
+For every permitted initial state and valid input,
+for every execution prefix of the modeled function,
+    observed_external_effects(prefix) ⊆ declared_external_effects.
+
+For every modeled exceptional exit,
+    exception_behavior is included in declared_partial_behaviors.
+
+If Diverge is not permitted, prove termination under the stated model.
+If no partial behavior is permitted, prove normal return satisfying
+    the declared return and boundary contracts.
+```
+
+The external trace includes observation events (file reads, time, randomness,
+environment, external state reads) as well as changes (console, writes,
+network/process effects, etc.). A read does not become pure because its
+return value is discarded. Include effects before exceptions and before
+nontermination; a postcondition on normal returns alone is insufficient.
+Preserve EFCT's distinction between external effects and partial behavior,
+and the exact meaning of bare pure vs explicit empty pure() vs declared
+partial/effect allowlists. If proving deterministic behavior, define the
+equivalence of legal inputs and external observations; empty writes alone
+does not establish determinism.
+
+### First useful proof obligation: external effect reachability
+
+```python
+from efct import pure
+
+@pure()
+def calculate(x: int) -> int:
+    if x + 1 <= x:
+        print("unreachable")
+    return x * 2
+```
+
+A theorem universally quantifying exact integer x and proving the guard
+false is enough to eliminate that branch's modeled effects when the
+translation and branch-refinement rule are justified. Do not confuse the
+theorem with a proof of all Python execution semantics. Retain condition
+evaluation effects and validate both branches as required by current
+language rules. A reachable print still produces Console and its modeled
+partial behaviors.
+
+### Second useful proof family: partial behaviors and relational facts
+
+Examples for later implementation, not supported claims about this PR:
+
+```python
+@pure()
+def safe_divide(x: int, y: int) -> int:
+    if y == 0:
+        return 0
+    return x // y
+
+@pure()
+def positive_divisor(x: int, y: int) -> int:
+    return x // (y * y + 1)
+```
+
+The first needs a sound dominating path fact and its invalidation under
+assignment/calls/joins. The second needs nonlinear arithmetic and accurate
+Python integer semantics. Both share the same mathematical nonzero goal
+rather than requiring a new hard-coded rule per expression. Preserve
+Python floor division/modulo semantics, including negative operands, when
+introducing those operations into the formal model. Arithmetic proof does
+not override unrelated errors or an effectful operand.
+
+### Third useful proof family: loops, objects and local mutation
+
+Model loop invariants and well-founded measures. A proof of mathematical
+termination is not automatically a proof of no modeled exception; consider
+CPython recursion limits and the existing resource-failure policy.
+
+For local mutation, use a heap/region model and explicit ownership,
+freshness, alias and escape reasoning. The eventual goal is to verify
+natural code such as local lists/dicts/arrays whose mutation is not
+externally observable, while still rejecting unauthorized writes to
+caller-owned or shared objects. Read effects, callbacks, descriptors,
+overloaded operators, destructors, identity observations and object escape
+must be modeled or excluded. Returning mutable values is a separate
+boundary-contract design question, not automatically allowed by proving a
+local mutation safe. Introduce new syntax support with evidence, rather than
+attempting to bypass lowering's existing unsupported-node diagnostics.
+
+### Proof integrity and the TCB
+
+A proof of the wrong theorem is still the wrong result. Source-to-HIR
+lowering, HIR-to-formal interpretation and primitive/API semantics must
+either be verified or explicitly listed as trusted assumptions. A small
+checker should validate an exact expected target, proof evidence, and
+allowed axiom closure; untrusted proof search (including AI or SMT) may
+produce candidate proofs but cannot decide acceptance. If AI is used, it
+must not edit the expected proposition, weaken the decorator, widen trusted
+effects, introduce sorry/axioms, or narrow allowed inputs to make proofs pass.
+Protect policy, semantic definitions and verification infrastructure from
+untrusted project code. Lean's kernel alone does not authenticate toolchain
+binaries, input/source correspondence or the CPython runtime.
+
+Anneal is a useful reference for compiler-IR capture, separate proof search
+and checking, TCB audit, replay, isolation and receipts. Verify current
+upstream source/docs before choosing any component. Its Rust-specific MIR
+and formal semantics are not the solution to Python's language model.
+Using Anneal to verify Efct's own Rust algorithms is a separate potential
+project, not a prerequisite or part of this PR's completion gate.
+
+## 13. Milestone gates for continuing implementation
+
+Treat this as an executable development backlog. The owner expects work
+to continue in a capable environment, not just documentation updates.
+
+### M0 — recover and validate the submitted prototype
+
+Complete sections 4–5 and 8. Check the actual branch diff, compile and format
+it, install a trusted Lean toolchain, run both test modes, and repair failures.
+Establish a baseline against the base commit when a regression is suspected.
+Add explicit static-only rejection tests for the same positive Lean fixtures;
+the existing test skips do not independently prove baseline rejection.
+Add positive real-runtime import/call and project/CLI tests. Investigate
+annotated-but-unassigned locals, path joins and exact type assumptions as
+part of guard semantics review. If a soundness issue is found, disable the
+affected proof refinement until corrected. Record failures as well as passes.
+
+### M1 — build the shared proof boundary
+
+Extract the Python-specific renderer from subprocess transport and replace
+stringly typed proof requests with a minimal typed obligation/result schema.
+Use existing HIR and analyzer facts, stable source spans and symbol bindings.
+Introduce a small Lean project with fixed trusted imports, version pinning,
+structured proof checking/audit, resource controls, per-analysis deduplication
+and source/evidence identity. Preserve the default static backend and keep
+the new one explicitly opt-in until security gates are complete.
+
+Acceptance: positive and negative fixtures execute under a real pinned
+Lean toolchain; wrong-target and untrusted evidence fail closed; verified
+results are attributable to the exact obligation, code and backend.
+Add opt-in CI and measure overhead. Avoid adding a generic IR or persistent
+process just for architectural aesthetics.
+
+### M2 — materially improve supported Python code
+
+Implement path-sensitive external effect reachability and nonzero/index
+obligations on existing supported integer/tuple semantics. Reuse a common
+semantic expression fragment and theorem library. Add nonlinear proof
+automation if justified and pinned. Include several genuinely useful
+programs rejected by the old analyzer for proof precision (not because of
+unsupported syntax). Show unchanged source passes the new verifier, and
+paired reachable-effect / exception cases remain rejected. Record actual
+coverage and timing; no invented percentages.
+
+### M3 — close the production trust gap
+
+Complete toolchain/runtime/evidence binding, proof audit/replay, subprocess
+isolation and resource limits, runtime and project consistency, clear
+diagnostics, CI and documentation. Integrate proof provenance into
+Certificate/Receipt without pretending existing static certificates are
+Lean proofs. Review all P0 blockers before publishing a Lean-enabled
+release or enabling it by default. M0–M3 are the bounded near-term
+implementation goal; finish as much as the available environment permits,
+with a concrete blocker and reproducible evidence for anything incomplete.
+
+### M4+ — broader semantic verification
+
+Once the proof boundary is reliable, model a larger HIR fragment directly
+in Lean. Extend loops and termination, then carefully expand containers,
+local mutation and ownership/aliasing. Introduce new language operations
+only with semantic correspondence and runtime contracts. Reuse infrastructure
+for TypeScript/JavaScript with their own semantics. Proving the Rust fast
+path sound relative to the model is a valuable longer-term goal. This is
+not a demand to support every Python/JS feature in one PR; no general
+decision procedure exists for arbitrary program effects or termination.
+
+### Completion and reporting discipline
+
+After each milestone, commit coherent changes and update the PR with:
+- current commit and exact environment/toolchain versions;
+- commands actually executed, status, passes/failures/skips;
+- same-source baseline versus Lean-enabled outcomes;
+- changed scope, trust assumptions, known false-positive risks;
+- remaining blockers and the next concrete implementation step.
+
+Keep PR #1 draft until soundness and release-policy review. Do not merge
+main, publish packages, claim tests passed when not run, or broaden the
+trust policy merely to demonstrate progress. If repository permissions or
+build dependencies block work, report the exact failure and preserve all
+verified progress on the branch.
+
+## 14. Copyable prompt for a fresh session
+
+> You are continuing implementation of ririv/efct, not starting a new
+> project. Work on the existing experimental/lean-effect-backend branch
+> and draft PR #1. Read docs/lean-backend-handoff.md in full, then inspect
+> the current branch and repository instructions. This document is the
+> complete context; no earlier chat is required.
+>
+> The agreed architecture is existing CPython/ECMAScript frontends and
+> existing protocol AST/Python HIR + the current Rust static analyzer as
+> fast path + Lean 4 directly as a supplemental proof backend. Do not
+> replace existing IR or add a second parser. Use a typed semantic view
+> derived from existing HIR only where required. Do not depend on Anneal
+> for Python analysis. Keep the existing effect/partial contracts, runtime
+> checks and fail-closed policy.
+>
+> Actually implement and test M0 through M3 in order as feasible: establish
+> both baselines, repair the initial integer guard experiment, implement
+> a structured reusable proof boundary, expand proof precision for
+> meaningful Python examples, and close the identified trust/CI/runtime
+> gaps. Use real Lean and supported Rust/Python tooling. Prefer changes
+> that remove conservative false rejections without allowing violations.
+> Do not stop at a design memo or merely report that a branch exists.
+>
+> Record reproducible tests, actual results and remaining risks in commits
+> and PR #1. Keep it draft pending soundness review. If blocked, document
+> exactly what was tried and what the next developer must do. Continue
+> broader HIR semantics, termination, heap reasoning and TS/JS only in
+> separately justified increments after the foundation is sound.
