@@ -17,6 +17,7 @@ use crate::types::Type;
 mod calls;
 mod context_managers;
 mod expressions;
+mod lean_guard;
 mod matches;
 mod module_symbols;
 mod signatures;
@@ -337,6 +338,7 @@ fn analyze_module(
         exceptions: &exceptions,
         externals: &externals,
         api_imports: &api_imports,
+        lean_proofs: lean_guard::ProofCache::default(),
         policy,
     };
     let mut provisional_diagnostics = Vec::new();
@@ -437,6 +439,7 @@ struct AnalysisEnvironment<'a> {
     externals: &'a BTreeMap<String, ExternalDefinition>,
     api_imports: &'a BTreeMap<String, crate::api_model::ImportBinding>,
     policy: TrustPolicy,
+    lean_proofs: lean_guard::ProofCache,
 }
 
 impl AnalysisEnvironment<'_> {
@@ -465,6 +468,7 @@ impl AnalysisEnvironment<'_> {
                 api_imports: self.api_imports,
                 policy: self.policy,
                 locals: BTreeMap::new(),
+                lean: lean_guard::ProofContext::new(&self.lean_proofs, function, signature),
                 diagnostics,
                 loop_depth: 0,
                 calls: BTreeSet::new(),
@@ -498,6 +502,7 @@ struct FunctionAnalyzer<'a> {
     api_imports: &'a BTreeMap<String, crate::api_model::ImportBinding>,
     policy: TrustPolicy,
     locals: BTreeMap<String, Type>,
+    lean: lean_guard::ProofContext<'a>,
     diagnostics: &'a mut Vec<Diagnostic>,
     loop_depth: usize,
     calls: BTreeSet<CallEdge>,

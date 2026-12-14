@@ -443,6 +443,11 @@ impl FunctionAnalyzer<'_> {
                                 SubscriptOutcome::AlwaysRaises(SubscriptFailure::TupleIndex)
                             }
                             None => match homogeneous_tuple_element(&value.value_type) {
+                                Some(element)
+                                    if self.lean.tuple_index_in_bounds(slice, elements.len()) =>
+                                {
+                                    SubscriptOutcome::Total(element)
+                                }
                                 Some(element) => SubscriptOutcome::MayRaise {
                                     value_type: element,
                                     failure: SubscriptFailure::TupleIndex,
@@ -559,7 +564,8 @@ impl FunctionAnalyzer<'_> {
     ) {
         let partiality = match operator {
             BinaryOperator::FloorDivide | BinaryOperator::Modulo
-                if static_integer(right) != Some(StaticInteger::NonZero) =>
+                if static_integer(right) != Some(StaticInteger::NonZero)
+                    && !self.lean.nonzero(right) =>
             {
                 let operation = match operator {
                     BinaryOperator::FloorDivide => "Integer floor division",

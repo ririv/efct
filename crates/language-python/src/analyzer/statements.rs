@@ -54,6 +54,13 @@ impl FunctionAnalyzer<'_> {
     }
 
     pub(super) fn statements(&mut self, statements: &[Statement]) -> Option<StatementAnalysis> {
+        let assumptions = self.lean.depth();
+        let result = self.statement_block(statements);
+        self.lean.restore(assumptions);
+        result
+    }
+
+    fn statement_block(&mut self, statements: &[Statement]) -> Option<StatementAnalysis> {
         let mut effects = EffectFormula::new();
         let mut possible_effects = EffectFormula::new();
         let mut flows = super::ControlFlowSet::single(ControlFlow::FallsThrough);
@@ -726,22 +733,33 @@ impl FunctionAnalyzer<'_> {
         span: SourceSpan,
     ) -> Option<StatementAnalysis> {
         let truth = static_boolean(condition);
-        let condition = self.analyze_expression(condition)?;
-        if condition.value.is_never() {
+        let evaluated = self.analyze_expression(condition)?;
+        if evaluated.value.is_never() {
             return Some(StatementAnalysis::from_parts(
                 ControlFlow::ExceptionExit,
-                condition.value.effects,
-                condition.possible_effects,
+                evaluated.value.effects,
+                evaluated.possible_effects,
             ));
         }
-        if condition.value.value_type != Type::Bool {
+        if evaluated.value.value_type != Type::Bool {
             self.error("P1104", span, "An if condition must be an exact bool");
             return None;
         }
+        let predicate = self.lean.guard(condition);
+        let truth = match (truth, &predicate) {
+            (StaticBoolean::Unknown, Some(predicate)) => self.lean.prove(predicate),
+            _ => truth,
+        };
         let initial = self.locals.clone();
         let calls_before_body = self.calls.clone();
         let origins_before_body = self.direct_origins.clone();
-        let body_result = self.statements(body)?;
+        let assumptions = self.lean.push(
+            predicate.as_ref().filter(|_| truth != StaticBoolean::False),
+            true,
+        );
+        let body_result = self.statements(body);
+        self.lean.restore(assumptions);
+        let body_result = body_result?;
         let body_locals = self.locals.clone();
         let calls_after_body = self.calls.clone();
         let origins_after_body = self.direct_origins.clone();
@@ -750,7 +768,13 @@ impl FunctionAnalyzer<'_> {
             self.direct_origins = origins_before_body;
         }
         self.locals = initial.clone();
-        let otherwise_result = self.statements(otherwise)?;
+        let assumptions = self.lean.push(
+            predicate.as_ref().filter(|_| truth != StaticBoolean::True),
+            false,
+        );
+        let otherwise_result = self.statements(otherwise);
+        self.lean.restore(assumptions);
+        let otherwise_result = otherwise_result?;
         let otherwise_locals = self.locals.clone();
         if truth == StaticBoolean::True {
             self.calls = calls_after_body;
@@ -769,8 +793,17 @@ impl FunctionAnalyzer<'_> {
             ),
         };
 
-        let mut effects = condition.value.effects;
-        let mut possible_effects = condition.possible_effects;
+        // A surviving path can carry a condition into later statements in
+        // this block. A join with two surviving paths discards the condition.
+        if truth == StaticBoolean::Unknown
+            && body_result.flows.may_fall_through() != otherwise_result.flows.may_fall_through()
+        {
+            self.lean
+                .push(predicate.as_ref(), body_result.flows.may_fall_through());
+        }
+
+        let mut effects = evaluated.value.effects;
+        let mut possible_effects = evaluated.possible_effects;
         let flows = match truth {
             StaticBoolean::True => {
                 effects.extend(body_result.direct_effects);
