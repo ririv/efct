@@ -135,8 +135,13 @@ impl<'a> ProofContext<'a> {
             write!(prefix, "{negation}({}) → ", assumption.0)
                 .expect("writing to a String cannot fail");
         }
+        // Prove the two bounds separately so omega emits a constructive conjunction.
+        let tactic = match &predicate.0 {
+            Goal::TupleBounds(..) => "constructor <;> omega",
+            Goal::Compare(..) => "omega",
+        };
         self.cache.check(format!(
-            "def efct_expected : Prop := ({prefix}({0})) ∨ ({prefix}¬ ({0}))\ntheorem efct_guard : efct_expected := by\n  first\n  | left; intros; omega\n  | right; intros; omega\n",
+            "def efct_expected : Prop := ({prefix}({0})) ∨ ({prefix}¬ ({0}))\ntheorem efct_guard : efct_expected := by\n  first\n  | left; intros; {tactic}\n  | right; intros; omega\n",
             predicate.0,
         ))
     }
