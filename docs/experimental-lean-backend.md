@@ -64,6 +64,13 @@ for every input. The proof checks `break`, `continue`, and the loop `else`
 path. It checks the condition again at the iteration limit and fails the
 proof if another iteration is possible.
 
+Lean also models `ZeroDivisionError` from integer division and modulo and
+`IndexError` from tuple indexing. A `try` containing one `return` can use one
+unbound handler for either built-in exception. The proof carries the condition
+that caused the exception into the handler and checks whether the handler
+returns normally. For example, `return x // (y + 1)` is safe in a handler for
+`ZeroDivisionError` raised by `return x // y`.
+
 Lean checks that evaluation returns normally for every allowed input
 without reaching a modeled console operation. The evaluator defines signed
 integer division, modulo, positive and negative tuple indices, and evaluation
@@ -94,7 +101,7 @@ builtin `len` before authorizing its tuple-length model. The CPython frontend,
 the correspondence between the Lean evaluator and CPython, and runtime
 exact-type and dependency contracts are part of the trust boundary. Existing
 HIR obligations and ordinary analysis handle constructs outside the AST
-fragment, including recursion, exception handlers, dynamically sized loops,
+fragment, including recursion, general exception handlers, dynamically sized loops,
 and external APIs. A project AST snapshot over the request budget can still
 use module-local proofs.
 

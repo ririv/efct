@@ -588,6 +588,77 @@ def check(y: int) -> None:
         assert any("undeclared effect console" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("recovery_divisor", ["y + 1", "y"])
+def test_ast_exception_handler_knows_division_failed(recovery_divisor: str) -> None:
+    result = diagnostics(
+        fixture(
+            "    try:\n"
+            "        return x // y\n"
+            "    except ZeroDivisionError:\n"
+            f"        return x // ({recovery_divisor})"
+        )
+    )
+    if LEAN_ENABLED and recovery_divisor == "y + 1":
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_exception_handler_does_not_catch_other_exception_types() -> None:
+    result = diagnostics(
+        fixture(
+            "    try:\n"
+            "        return x // y\n"
+            "    except IndexError:\n"
+            "        return 0"
+        )
+    )
+    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_exception_handler_knows_tuple_index_was_out_of_bounds() -> None:
+    result = diagnostics(
+        fixture(
+            "    try:\n"
+            "        return (x, 5)[y]\n"
+            "    except IndexError:\n"
+            "        if -2 <= y < 2:\n"
+            '            print("unreachable")\n'
+            "        return 0"
+        )
+    )
+    if LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
+@pytest.mark.skipif(not LEAN_ENABLED, reason="requires the Lean-enabled extension")
+def test_ast_exception_handler_executes_verified_python(tmp_path: Path) -> None:
+    (tmp_path / "caught.py").write_text(
+        fixture(
+            "    try:\n"
+            "        return x // y\n"
+            "    except ZeroDivisionError:\n"
+            "        return x // (y + 1)"
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from caught import calculate; assert calculate(7, -3) == -3; assert calculate(7, 0) == 7",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("alias", ["from arithmetic import divide as quotient", "import arithmetic as lib"])
 @pytest.mark.parametrize("safe", [True, False])
 def test_ast_specializes_imported_project_calls(
