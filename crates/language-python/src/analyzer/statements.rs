@@ -35,6 +35,7 @@ impl FunctionAnalyzer<'_> {
         if self.validate_returns
             && self.signature.returns != Type::None
             && analysis.flows.may_fall_through()
+            && !self.lean.ast_proves_totality()
         {
             self.diagnostics.push(Diagnostic::error(
                 "P1105",

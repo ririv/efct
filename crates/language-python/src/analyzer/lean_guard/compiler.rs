@@ -39,7 +39,8 @@ theorem efct_ast_total : EfctAst.Total efct_ast_program := by
   intro input
   simp only [efct_ast_program, EfctAst.Term.eval, EfctAst.Arithmetic.eval, EfctAst.Relation.eval,
     EfctAst.bindIf, EfctAst.isSomeIf, EfctAst.Value.asInt, EfctAst.Value.asBool,
-    EfctAst.Value.asTuple, EfctAst.Value.subscript, EfctAst.Value.atOffset, EfctAst.extend,
+    EfctAst.Value.asTuple, EfctAst.Value.subscript, EfctAst.Value.atOffset, EfctAst.Value.atPosition,
+    EfctAst.extend, Int.reduceEq, Int.reduceLT, Int.reduceLE, Int.reduceAdd,
     List.length_cons, List.length_nil, Int.ofNat_zero, Nat.succ.injEq, Nat.succ_ne_zero,
     if_true, if_false, Option.bind_some, Option.bind_none, Option.isSome_some, Option.isSome_none,
     decide_eq_true_eq]
@@ -56,7 +57,12 @@ pub(super) fn check_ast(bin: &str, request: &Request, remaining: Duration) -> Op
     let source = format!(
         "{AST_CHECKER}\ndef efct_ast_program : EfctAst.Term := efct_decode_ast {payload}\n{AST_PROOF}\nefct_audit_ast {payload} \"{digest}\"\n"
     );
-    run(bin, request, &source, remaining)
+    run(
+        bin,
+        request,
+        &source,
+        remaining.min(Duration::from_secs(12)),
+    )
 }
 
 #[cfg(unix)]
@@ -79,7 +85,7 @@ fn audit(
 ) -> Option<CheckedReply> {
     let digest = &request.sha256;
     let source = format!("{CHECKER}\n{theorem}\nefct_audit {payload} \"{digest}\"\n");
-    run(bin, request, &source, remaining)
+    run(bin, request, &source, remaining.min(Duration::from_secs(5)))
 }
 
 #[cfg(unix)]
@@ -96,11 +102,7 @@ fn run(bin: &str, request: &Request, source: &str, remaining: Duration) -> Optio
         .args(["--stdin", "-j", "1", "-M", "2048"])
         .current_dir(directory)
         .env_clear();
-    let reply = unix::exchange(
-        command,
-        source.as_bytes(),
-        remaining.min(Duration::from_secs(5)),
-    )?;
+    let reply = unix::exchange(command, source.as_bytes(), remaining)?;
     request.decode_reply(&reply)
 }
 

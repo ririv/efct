@@ -49,13 +49,20 @@ def positive_scale(value: int, offset: int) -> int:
 
 ## Proofs from the CPython AST
 
-For supported pure functions, Efct sends the complete original module AST
-with the source span identifying the function. Lean resolves the selected
-body and constructs its own typed fragment. The fragment covers exact integer
-and Boolean values, fixed tuples of supported values, short-circuit Boolean
-expressions, conditionals, and returning `if` blocks. It also covers
-nonrecursive calls to supported same-module definitions with unambiguous
-global bindings and explicit positional arguments.
+For supported pure functions, Efct sends the original CPython module AST and
+the source span identifying the function. In small projects the request
+includes the available project module ASTs. Lean resolves direct same-module
+calls and absolute project imports from those ASTs, including both `from
+module import function as alias` and `import module as alias`. Calls require
+unambiguous bindings, explicit positional arguments, and nonrecursive targets.
+
+The evaluator covers exact integers, Booleans, `None`, fixed tuples,
+short-circuit expressions and chained integer comparisons. It tracks local
+assignments through branches and checks assertions. It supports `for` over
+fixed tuples and proves `while` loops that exit after at most three iterations
+for every input. The proof checks `break`, `continue`, and the loop `else`
+path. It checks the condition again at the iteration limit and fails the
+proof if another iteration is possible.
 
 Lean checks that evaluation returns normally for every allowed input
 without reaching a modeled console operation. The evaluator defines signed
@@ -81,13 +88,15 @@ def safe_divide(x: int, divisor: int) -> int:
     return divide(x, divisor if divisor != 0 else 1)
 ```
 
-The request is bound to the source AST, function span, and pinned Lean
-revision. Efct also checks whether external symbol definitions override the
+The request is bound to the source ASTs, module name, function span, and
+pinned Lean revision. Efct also checks whether external symbol definitions override the
 builtin `len` before authorizing its tuple-length model. The CPython frontend,
 the correspondence between the Lean evaluator and CPython, and runtime
 exact-type and dependency contracts are part of the trust boundary. Existing
 HIR obligations and ordinary analysis handle constructs outside the AST
-fragment.
+fragment, including recursion, exception handlers, dynamically sized loops,
+and external APIs. A project AST snapshot over the request budget can still
+use module-local proofs.
 
 ## Build and test
 

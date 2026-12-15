@@ -161,7 +161,25 @@ fn analyze(
         })
         .collect();
     let flattened = flatten_modules(modules.clone());
-    let mut analyzed = analyzer::analyze_with_externals(&flattened, external_definitions, policy);
+    // Capture original AST envelopes, before project name resolution rewrites HIR.
+    let source_modules = crate::EXPERIMENTAL_LEAN_BIN.map(|_| {
+        modules
+            .iter()
+            .filter(|(name, _)| !is_system_import(name))
+            .filter_map(|(name, module)| {
+                let ast = module
+                    .functions
+                    .iter()
+                    .find_map(|function| function.source_ast.as_deref())?;
+                Some((name.as_str(), ast))
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
+    let source_modules = source_modules.as_ref().filter(|sources| {
+        sources.values().map(|ast| ast.len()).sum::<usize>() <= crate::MAX_LEAN_AST_BYTES
+    });
+    let mut analyzed =
+        analyzer::analyze_with_externals(&flattened, external_definitions, policy, source_modules);
     for diagnostic in &mut analyzed {
         if let Some(function) = &diagnostic.function
             && let Some(filename) = filenames.get(function)
