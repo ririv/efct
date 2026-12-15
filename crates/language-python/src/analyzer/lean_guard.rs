@@ -26,7 +26,7 @@ use super::typing::{StaticBoolean, statements_bind_name};
 const MAX_PROOFS: usize = 32;
 const MAX_MODULE_PROOF_TIME: Duration = Duration::from_secs(12);
 const MAX_AST_PROOFS: usize = 16;
-const MAX_MODULE_AST_TIME: Duration = Duration::from_secs(12);
+const MAX_MODULE_AST_TIME: Duration = Duration::from_secs(30);
 const MAX_ASSUMPTIONS: usize = 8;
 const MAX_TERM_DEPTH: usize = 12;
 const MAX_TERM_NODES: usize = 64;

@@ -57,7 +57,12 @@ pub(super) fn check_ast(bin: &str, request: &Request, remaining: Duration) -> Op
     let source = format!(
         "{AST_CHECKER}\ndef efct_ast_program : EfctAst.Term := efct_decode_ast {payload}\n{AST_PROOF}\nefct_audit_ast {payload} \"{digest}\"\n"
     );
-    run(bin, request, &source, remaining)
+    run(
+        bin,
+        request,
+        &source,
+        remaining.min(Duration::from_secs(12)),
+    )
 }
 
 #[cfg(unix)]
@@ -80,7 +85,7 @@ fn audit(
 ) -> Option<CheckedReply> {
     let digest = &request.sha256;
     let source = format!("{CHECKER}\n{theorem}\nefct_audit {payload} \"{digest}\"\n");
-    run(bin, request, &source, remaining)
+    run(bin, request, &source, remaining.min(Duration::from_secs(5)))
 }
 
 #[cfg(unix)]
@@ -97,11 +102,7 @@ fn run(bin: &str, request: &Request, source: &str, remaining: Duration) -> Optio
         .args(["--stdin", "-j", "1", "-M", "2048"])
         .current_dir(directory)
         .env_clear();
-    let reply = unix::exchange(
-        command,
-        source.as_bytes(),
-        remaining.min(Duration::from_secs(5)),
-    )?;
+    let reply = unix::exchange(command, source.as_bytes(), remaining)?;
     request.decode_reply(&reply)
 }
 
