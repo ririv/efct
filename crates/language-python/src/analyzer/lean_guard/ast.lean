@@ -17,7 +17,8 @@ inductive SequenceKind where
 
 inductive Kind where
   | int | bool | unit | sequence (kind : SequenceKind) | tuple (members : List Kind)
-  deriving BEq
+  | variadic (element : Kind)
+  deriving BEq, ToExpr
 
 inductive Arithmetic where
   | add | subtract | multiply | floorDivide | modulo
@@ -48,6 +49,9 @@ abbrev Eval := Except Failure
 structure Inputs where
   integer : Nat → Int
   units : Nat → List Nat
+  tupleLength : Nat → Nat
+  tupleInteger : Nat → Nat → Int
+  tupleUnits : Nat → Nat → List Nat
 
 -- A closed view of the original Python AST over exact runtime data types.
 inductive Term where
@@ -57,6 +61,7 @@ inductive Term where
   | parameter (slot : Nat)
   | sequenceParameter (kind : SequenceKind) (slot : Nat)
   | sequenceLiteral (kind : SequenceKind) (units : List Nat)
+  | tupleParameter (kind : Kind) (slot : Nat)
   | concatenate (left right : Term)
   | negate (operand : Term)
   | arithmetic (operator : Arithmetic) (left right : Term)
@@ -83,6 +88,15 @@ inductive Value where
   | unit
   | immutableSequence (kind : SequenceKind) (units : List Nat)
   | tuple (values : List Value)
+  | variadic (kind : Kind) (length : Nat) (integer : Nat → Int) (units : Nat → List Nat)
+
+def Value.tupleElement (kind : Kind) (integer : Int) (units : List Nat) : Eval Value :=
+  match kind with
+  | .int => .ok (.int integer)
+  | .bool => .ok (.bool (decide (integer ≠ 0)))
+  | .unit => .ok .unit
+  | .sequence kind => .ok (.immutableSequence kind units)
+  | _ => .error .invalidValue
 
 def Value.asInt : Value → Eval Int
   | .int value => .ok value
@@ -99,6 +113,7 @@ def Value.asTuple : Value → Eval (List Value)
 def Value.length : Value → Eval Value
   | .tuple values => .ok (.int (Int.ofNat values.length))
   | .immutableSequence _ units => .ok (.int (Int.ofNat units.length))
+  | .variadic _ length _ _ => .ok (.int (Int.ofNat length))
   | _ => .error .invalidValue
 
 def Value.concatenate : Value → Value → Eval Value
@@ -113,8 +128,18 @@ def Value.atOffset : List Value → Int → Eval Value
   | [], _ => .error (.raised .index)
   | first :: rest, offset => if offset = 0 then .ok first else atOffset rest (offset - 1)
 
-def Value.subscript (values : List Value) (index : Int) : Eval Value :=
-  atOffset values (if index < 0 then index + Int.ofNat values.length else index)
+def signedOffset (length : Nat) (index : Int) : Int :=
+  if index < 0 then index + Int.ofNat length else index
+
+def Value.subscript : Value → Int → Eval Value
+  | .tuple values, index => atOffset values (signedOffset values.length index)
+  | .variadic kind length integer units, index =>
+      let offset := signedOffset length index
+      if -(Int.ofNat length) ≤ index then
+        if index < Int.ofNat length then tupleElement kind (integer offset.toNat) (units offset.toNat)
+        else .error (.raised .index)
+      else .error (.raised .index)
+  | _, _ => .error .invalidValue
 
 def Value.atPosition : List Value → Nat → Eval Value
   | [], _ => .error .invalidValue
@@ -215,6 +240,8 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value) : Term → Eval Val
   | .parameter index => .ok (.int (input.integer index))
   | .sequenceParameter kind index => .ok (.immutableSequence kind (input.units index))
   | .sequenceLiteral kind units => .ok (.immutableSequence kind units)
+  | .tupleParameter kind index =>
+      .ok (.variadic kind (input.tupleLength index) (input.tupleInteger index) (input.tupleUnits index))
   | .concatenate left right =>
       (left.eval input locals).bind fun lhs =>
         (right.eval input locals).bind (Value.concatenate lhs)
@@ -236,7 +263,7 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value) : Term → Eval Val
         ((tail.eval input locals).bind Value.asTuple).bind fun rest =>
           .ok (.tuple (value :: rest))
   | .subscript tuple index =>
-      ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
+      (tuple.eval input locals).bind fun values =>
         ((index.eval input locals).bind Value.asInt).bind fun offset =>
           Value.subscript values offset
   | .tupleElement tuple position =>
@@ -340,6 +367,12 @@ private def annotation (fuel : Nat) (json : Json) : Except String Kind := do
     let elements ←
       if (← kindOf slice) == "tuple" then slice.getObjValAs? (List Json) "elements"
       else pure [slice]
+    if let [element, marker] := elements then
+      if ((marker.getObjVal? "value").bind kindOf).toOption == some "ellipsis" then
+        let kind ← annotation fuel element
+        match kind with
+        | .int | .bool | .unit | .sequence _ => return .variadic kind
+        | _ => throw "Unsupported variadic tuple element type"
     unless elements.length <= 16 do
       throw "Tuple type is too large"
     return .tuple (← elements.mapM (annotation fuel))
@@ -374,6 +407,10 @@ private def symbolicValue (kind : Kind) : StateM Nat Term :=
     let index ← get
     modify (· + 1)
     return .sequenceParameter kind index
+  | .variadic kind => do
+    let index ← get
+    modify (· + 1)
+    return .tupleParameter kind index
   | .tuple members => do
     let terms ← members.mapM symbolicValue
     return terms.foldr Term.tupleCons .emptyTuple
@@ -619,9 +656,12 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
   | "subscript" =>
     unless (← json.getObjValAs? String "context") == "load" do
       throw "Expected to read a tuple element"
-    let (.tuple members, tuple) ← child "value" | throw "Expected a fixed tuple"
+    let (kind, tuple) ← child "value"
     let index ← expect .int (← child "slice")
-    return (← memberKind members index, .subscript tuple index)
+    match kind with
+    | .tuple members => return (← memberKind members index, .subscript tuple index)
+    | .variadic element => return (element, .subscript tuple index)
+    | _ => throw "Expected a tuple"
   | "unary" =>
     let operand ← child "operand"
     match ← json.getObjValAs? String "operator" with
@@ -669,8 +709,8 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     if let .builtinLen := binding then
       let [(kind, value)] := values | throw "Expected one argument to len"
       match kind with
-      | .tuple _ | .sequence _ => return (.int, .length value)
-      | _ => throw "Expected a fixed tuple, string, or bytes argument to len"
+      | .tuple _ | .variadic _ | .sequence _ => return (.int, .length value)
+      | _ => throw "Expected a tuple, string, or bytes argument to len"
     let moduleName := importModule.getD context.moduleName
     let (items, definition) ← match importModule with
       | none => pure (context.items, some binding)
@@ -812,7 +852,7 @@ end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 5 do
+  unless (← request.getObjValAs? Nat "version") == 6 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"

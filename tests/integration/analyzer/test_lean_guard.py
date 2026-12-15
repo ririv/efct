@@ -699,6 +699,61 @@ def calculate(data: {kind}) -> {kind}:
         assert any("undeclared effect console" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("endpoint", ["<", "<="])
+@pytest.mark.parametrize(("element", "fallback"), [("int", "0"), ("str", '""')])
+def test_ast_variadic_tuple_bounds_with_empty_and_negative_indices(
+    endpoint: str, element: str, fallback: str
+) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def lookup(values: tuple[{element}, ...], index: int) -> {element}:
+    if -len(values) <= index {endpoint} len(values):
+        return values[index]
+    return {fallback}
+"""
+    )
+    if LEAN_ENABLED and endpoint == "<":
+        assert result == []
+    else:
+        assert any("IndexError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.skipif(not LEAN_ENABLED, reason="requires the Lean-enabled extension")
+def test_ast_variadic_tuple_runtime_matches_signed_offsets(tmp_path: Path) -> None:
+    (tmp_path / "tuple_fixture.py").write_text(
+        """from efct import pure
+
+@pure()
+def lookup(values: tuple[int, ...], index: int) -> int:
+    if -len(values) <= index < len(values):
+        return values[index]
+    return 0
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """from tuple_fixture import lookup
+
+assert lookup((), 0) == 0
+assert lookup((10, 20), -2) == 10
+assert lookup((10, 20), -1) == 20
+assert lookup((10, 20), 2) == 0
+""",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("alias", ["from arithmetic import divide as quotient", "import arithmetic as lib"])
 @pytest.mark.parametrize("safe", [True, False])
 def test_ast_specializes_imported_project_calls(

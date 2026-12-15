@@ -45,6 +45,7 @@ theorem efct_ast_total : EfctAst.Total efct_ast_program := by
     EfctAst.Value.length, EfctAst.Value.concatenate,
     EfctAst.Relation.compareValues, EfctAst.Relation.ordered, EfctAst.compareUnits,
     EfctAst.Value.asTuple, EfctAst.Value.subscript, EfctAst.Value.atOffset, EfctAst.Value.atPosition,
+    EfctAst.signedOffset, EfctAst.Value.tupleElement,
     EfctAst.extend, Int.reduceEq, Int.reduceLT, Int.reduceLE, Int.reduceAdd,
     List.length_cons, List.length_nil, List.length_append, List.cons_append, List.nil_append,
     Int.natCast_add, Int.ofNat_zero, Nat.succ.injEq, Nat.succ_ne_zero, Nat.reduceLT,

@@ -60,7 +60,9 @@ The evaluator covers exact integers, Booleans, `None`, strings, bytes, and
 fixed tuples. It supports short-circuit expressions and chained comparisons
 of integers, strings, and bytes. String operations use Unicode code points,
 and byte operations use byte values. Concatenation and the builtin `len`
-are modeled for both. The evaluator tracks local
+are modeled for both. The evaluator also models length and signed indexing
+for variadic tuples of supported scalar values, including empty tuples.
+It tracks local
 assignments through branches and checks assertions. It supports `for` over
 fixed tuples and proves `while` loops that exit after at most three iterations
 for every input. The proof checks `break`, `continue`, and the loop `else`

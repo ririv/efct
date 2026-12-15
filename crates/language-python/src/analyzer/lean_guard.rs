@@ -390,6 +390,12 @@ fn ast_value_type(kind: &Type) -> bool {
     match kind {
         Type::Int | Type::Bool | Type::None | Type::Str | Type::Bytes => true,
         Type::TupleFixed(elements) => elements.iter().all(ast_value_type),
+        Type::TupleVariadic(element) => {
+            matches!(
+                element.as_ref(),
+                Type::Int | Type::Bool | Type::None | Type::Str | Type::Bytes
+            )
+        }
         _ => false,
     }
 }

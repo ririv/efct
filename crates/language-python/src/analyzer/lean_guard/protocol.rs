@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(super) const VERSION: u8 = 1;
-pub(super) const AST_VERSION: u8 = 5;
+pub(super) const AST_VERSION: u8 = 6;
 const LEAN_REVISION: &str = "68218e876d2a38b1985b8590fff244a83c321783";
 
 #[derive(Serialize)]
