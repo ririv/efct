@@ -30,6 +30,43 @@ fn lean_literal(request: &Request) -> Option<String> {
 }
 
 #[cfg(unix)]
+const AST_CHECKER: &str = include_str!("ast.lean");
+
+#[cfg(unix)]
+const AST_PROOF: &str = "
+set_option linter.unusedSimpArgs false in
+theorem efct_ast_total : EfctAst.Total efct_ast_program := by
+  intro input
+  simp only [efct_ast_program, EfctAst.Term.eval, EfctAst.Arithmetic.eval, EfctAst.Relation.eval,
+    EfctAst.bindIf, EfctAst.isSomeIf, EfctAst.Value.asInt, EfctAst.Value.asBool,
+    Option.bind_some, Option.bind_none, Option.isSome_some, Option.isSome_none, decide_eq_true_eq]
+  all_goals (repeat' first | (split <;> simp_all) | omega)
+";
+
+#[cfg(unix)]
+pub(super) fn check_ast(bin: &str, request: &Request, remaining: Duration) -> Option<CheckedReply> {
+    if request.payload.len() > 2 * crate::MAX_LEAN_AST_BYTES + 512 {
+        return None;
+    }
+    let payload = ast_literal(&request.payload)?;
+    let digest = &request.sha256;
+    let source = format!(
+        "{AST_CHECKER}\ndef efct_ast_program : EfctAst.Term := efct_decode_ast {payload}\n{AST_PROOF}\nefct_audit_ast {payload} \"{digest}\"\n"
+    );
+    run(bin, request, &source, remaining)
+}
+
+#[cfg(unix)]
+fn ast_literal(payload: &str) -> Option<String> {
+    // The complete AST may contain user strings. Choose a raw-string delimiter
+    // that cannot occur in the payload, or decline the request.
+    (1..=8).find_map(|length| {
+        let fence = "#".repeat(length);
+        (!payload.contains(&format!("\"{fence}"))).then(|| format!("r{fence}\"{payload}\"{fence}"))
+    })
+}
+
+#[cfg(unix)]
 fn audit(
     bin: &str,
     request: &Request,
@@ -37,6 +74,13 @@ fn audit(
     theorem: &str,
     remaining: Duration,
 ) -> Option<CheckedReply> {
+    let digest = &request.sha256;
+    let source = format!("{CHECKER}\n{theorem}\nefct_audit {payload} \"{digest}\"\n");
+    run(bin, request, &source, remaining)
+}
+
+#[cfg(unix)]
+fn run(bin: &str, request: &Request, source: &str, remaining: Duration) -> Option<CheckedReply> {
     use std::path::Path;
     use std::process::Command;
 
@@ -49,8 +93,6 @@ fn audit(
         .args(["--stdin", "-j", "1", "-M", "2048"])
         .current_dir(directory)
         .env_clear();
-    let digest = &request.sha256;
-    let source = format!("{CHECKER}\n{theorem}\nefct_audit {payload} \"{digest}\"\n");
     let reply = unix::exchange(
         command,
         source.as_bytes(),
@@ -61,6 +103,15 @@ fn audit(
 
 #[cfg(not(unix))]
 pub(super) fn check(_bin: &str, _request: &Request, _remaining: Duration) -> Option<CheckedReply> {
+    None
+}
+
+#[cfg(not(unix))]
+pub(super) fn check_ast(
+    _bin: &str,
+    _request: &Request,
+    _remaining: Duration,
+) -> Option<CheckedReply> {
     None
 }
 
@@ -205,6 +256,18 @@ mod tests {
             target: &Predicate { span, goal },
         })
         .unwrap()
+    }
+
+    #[test]
+    fn embeds_ast_strings_without_closing_the_lean_literal() {
+        assert_eq!(
+            ast_literal(r#"{"name":"ordinary"}"#).as_deref(),
+            Some(r##"r#"{"name":"ordinary"}"#"##)
+        );
+        let quoted = concat!("\"", "#");
+        let expected = format!("r##\"{quoted}\"##");
+        assert_eq!(ast_literal(quoted), Some(expected));
+        assert!(ast_literal(&format!("\"{}", "#".repeat(8))).is_none());
     }
 
     #[test]

@@ -265,3 +265,72 @@ assert score(2, -(10**60)) == 0
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+AST_MODULE = '''"""An unrelated string with a Lean raw-string delimiter: "#."""
+from efct import pure
+
+_efct = pure()
+
+@pure()
+def guarded(x: int, y: int) -> bool:
+    return y > 2 and x // (y - 2) > 100
+
+@pure()
+def quotient(x: int, y: int) -> int:
+    return x // (y if y != 0 else 1)
+'''
+
+
+@pytest.mark.parametrize(
+    ("return_type", "body", "safe"),
+    [
+        ("bool", "return y > 2 and x // (y - 2) > 100", True),
+        ("int", "return x // (y if y != 0 else 1)", True),
+        ("int", "return x % (y if y != 0 else -1)", True),
+        ("bool", "return y > 2 and x // (y - 2 if y > 2 else 0) > 100", True),
+        ("int", "if y <= 0:\n        return 0\n    return x // (y if y > 0 else 0)", True),
+        ("bool", "return y >= 2 and x // (y - 2) > 100", False),
+        ("int", "return x // (y if y == 0 else 1)", False),
+        ("int", "return x % (y if y == 0 else -1)", False),
+    ],
+)
+def test_ast_function_proof_respects_control_flow(return_type: str, body: str, safe: bool) -> None:
+    source = f"""from efct import pure
+
+@pure()
+def calculate(x: int, y: int) -> {return_type}:
+    {body}
+"""
+    result = diagnostics(source)
+    if safe and LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_proof_survives_project_lowering_and_verified_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "arithmetic.py").write_text(AST_MODULE, encoding="utf-8")
+    app = tmp_path / "app.py"
+    app.write_text(
+        '''import efct
+from arithmetic import guarded, quotient
+
+_efct = efct.effects("console", "raise:builtins.OSError", "raise:builtins.ValueError")
+
+@efct.pure()
+def compute() -> tuple[bool, int, int]:
+    return (guarded(500, 2), quotient(7, -3), quotient(7, 0))
+
+print(compute())
+''',
+        encoding="utf-8",
+    )
+    assert main(["run", str(app)]) == (0 if LEAN_ENABLED else 1)
+    output = capsys.readouterr().out
+    if LEAN_ENABLED:
+        assert output == "(False, -3, 7)\n"
+    else:
+        assert "ZeroDivisionError" in output

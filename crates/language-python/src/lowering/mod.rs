@@ -16,6 +16,10 @@ mod statements;
 use module_contract::{ClassifiedModuleStatement, module_import_statements};
 
 pub fn lower(envelope: ProtocolEnvelope) -> Result<Module, Vec<Diagnostic>> {
+    let source_ast = crate::EXPERIMENTAL_LEAN_BIN
+        .and_then(|_| serde_json::to_string(&envelope).ok())
+        .filter(|ast| ast.len() <= crate::MAX_LEAN_AST_BYTES)
+        .map(std::sync::Arc::from);
     let efct_protocol::SourceLanguage::Python { root, .. } = envelope.language else {
         return Err(vec![Diagnostic::error(
             "P0002",
@@ -38,6 +42,7 @@ pub fn lower(envelope: ProtocolEnvelope) -> Result<Module, Vec<Diagnostic>> {
     }
 
     let mut context = LoweringContext {
+        source_ast,
         filename: envelope.filename.clone(),
         diagnostics: Vec::new(),
     };
@@ -95,6 +100,7 @@ pub fn lower(envelope: ProtocolEnvelope) -> Result<Module, Vec<Diagnostic>> {
         module.functions.push(Function {
             id: FunctionId(module.functions.len()),
             source_sha256: module.source_sha256.clone(),
+            source_ast: None,
             kind: FunctionKind::ModuleInitializer,
             name: MODULE_INITIALIZER_NAME.to_owned(),
             declaration,
@@ -119,6 +125,7 @@ pub fn lower(envelope: ProtocolEnvelope) -> Result<Module, Vec<Diagnostic>> {
 struct LoweringContext {
     filename: String,
     diagnostics: Vec<Diagnostic>,
+    source_ast: Option<std::sync::Arc<str>>,
 }
 
 impl LoweringContext {
@@ -268,6 +275,7 @@ impl LoweringContext {
                 module.functions.push(Function {
                     id,
                     source_sha256: module.source_sha256.clone(),
+                    source_ast: self.source_ast.clone(),
                     kind: FunctionKind::Declared,
                     name,
                     declaration,

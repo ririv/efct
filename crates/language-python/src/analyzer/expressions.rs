@@ -594,6 +594,7 @@ impl FunctionAnalyzer<'_> {
         let partiality = match operator {
             BinaryOperator::FloorDivide | BinaryOperator::Modulo
                 if static_integer(right) != Some(StaticInteger::NonZero)
+                    && !self.lean.ast_proves_totality()
                     && !self.lean.nonzero(right) =>
             {
                 let operation = match operator {

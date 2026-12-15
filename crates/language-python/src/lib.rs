@@ -13,6 +13,9 @@ use efct_protocol::{ProjectEnvelope, ProtocolEnvelope};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+const EXPERIMENTAL_LEAN_BIN: Option<&str> = option_env!("EFCT_EXPERIMENTAL_LEAN_BIN");
+const MAX_LEAN_AST_BYTES: usize = 128 * 1024;
+
 pub use runtime_plan::{
     ExceptionBinding, ModuleMembers, NamedField, NamedRuntimeType, RuntimeCallableKind,
     RuntimePlan, RuntimeType, SymbolImport, module_imports,

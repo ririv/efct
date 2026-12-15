@@ -61,6 +61,7 @@ pub struct ConstantDefinition {
 pub struct Function {
     pub id: FunctionId,
     pub source_sha256: String,
+    pub(crate) source_ast: Option<std::sync::Arc<str>>,
     pub kind: FunctionKind,
     pub name: String,
     pub declaration: FunctionDeclaration,
