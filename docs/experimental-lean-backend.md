@@ -49,15 +49,24 @@ def positive_scale(value: int, offset: int) -> int:
 
 ## Proofs from the CPython AST
 
-For supported pure functions, Efct sends the original CPython module AST and
-the source span identifying the function. In small projects the request
+For supported `pure` and `effects` declarations, Efct sends the original
+CPython module AST and the source span identifying the function or module
+initializer. In small projects the request
 includes the available project module ASTs. Lean resolves direct same-module
 calls and absolute project imports from those ASTs, including both `from
 module import function as alias` and `import module as alias`. Calls require
 unambiguous bindings and explicit positional arguments. Lean can prove
-direct recursion over integers when a natural-number measure strictly decreases on
-every reachable self-call. It checks the rest of the function body using the
-possible results of smaller calls.
+termination of direct and mutually recursive integer functions when a
+natural-number measure strictly decreases on every reachable recursive call.
+For a mutually recursive group the measure can use both the arguments and
+the current function. It checks each body using the possible results of
+smaller calls.
+
+For supported module initializers, Lean checks top-level calls in source
+order, including references to earlier immutable literal constants. It
+checks project imports whether Python starts the imported initializer or
+reuses its cached module. An uncached import also checks the effects of
+the imported initializer.
 
 The evaluator covers exact integers, Booleans, `None`, strings, bytes,
 optional values written as `T | None` over supported types, and fixed tuples.
@@ -79,7 +88,9 @@ over arbitrary finite lengths, including zero. Those loops can update integer
 locals that were already bound at entry. For integer `while` loops with a
 supported comparison against a constant, Lean can check that each iteration
 decreases a natural-number measure. The bounded proof also handles loops that
-exit in at most three iterations for every input.
+exit in at most three iterations for every input. A literal `while True` with
+only `pass` or `continue` has a divergence outcome that Lean checks against
+the declaration.
 
 Lean models `ZeroDivisionError` from integer division and modulo,
 `IndexError` from tuple indexing, and supported built-in and custom
@@ -93,20 +104,25 @@ optimization. The evaluator partitions modeled exception group leaves for
 explicit string messages. For modeled single exceptions it can also check
 `str(error)` in a handler.
 
-Lean checks that evaluation returns normally for every allowed input
-without reaching a modeled console operation. For declarations that permit
-registered built-in exceptions or exception group leaves, Lean can also
-prove that any escaping exception is covered by that declaration. The evaluator can
+Lean checks that all evaluation outcomes conform to the declaration for
+every allowed input. This can include permitted built-in exceptions,
+exception group leaves, divergence, and external effects. Lean uses the
+registered standard-library signatures and effects for calls such as
+`time.time_ns`, `random.randint`, `os.getenv`, `os.remove`, and `io.open`.
+Literal file modes determine whether `open` needs read access, write access,
+or both. The proof checks the arguments before checking the operation's
+effect and considers all outcomes the registry permits for each invocation.
+Results, exceptions, and their messages may vary from call to call. File
+handles and other opaque API results can be stored or discarded.
+The evaluator can
 invoke certified integer callbacks and specialize a higher-order call to a
 known project function. For exact strings, it models `strip` and `lower`
 as total deterministic transformations whose contents are unconstrained. The evaluator defines signed
 integer division, modulo, positive and negative tuple indices, and evaluation
 of call arguments before the callee body. The whole-function proof uses
 nonnegativity of integer squares, including squares computed from local values.
-It treats a reached `print`
-statement as outside pure evaluation, so a proof can establish that such a
-statement is unreachable. The Rust analyzer still validates call targets and
-the runtime checks their identities.
+The Rust analyzer still validates call targets and the runtime checks their
+identities.
 
 ```python
 from efct import partial, pure
@@ -131,8 +147,11 @@ corresponding models. The CPython frontend,
 the correspondence between the Lean evaluator and CPython, and runtime
 exact-type and dependency contracts are part of the trust boundary. Existing
 HIR obligations and ordinary analysis handle constructs outside the AST
-fragment, including mutual recursion, higher-order calls, list mutations in
-variable-length loops, and external APIs. A project AST snapshot over
+fragment, including more general recursive and higher-order calls, list
+mutations in variable-length loops, and configured third-party boundaries.
+Projects that define modules with the same names as modeled system modules
+use ordinary analysis to keep the module identities unambiguous.
+A project AST snapshot over
 the request budget can still use module-local proofs.
 
 ## Build and test
@@ -142,8 +161,9 @@ extracting it. The Linux x86-64 CI job verifies a pinned archive SHA-256 and
 tests both the Rust analyzer and the installed Python package. Use an absolute
 path to the actual Lean executable in an installation controlled by the build
 and deployment operator. On Unix, the Lean-enabled build precompiles the
-bundled AST checker. Each proof process imports that build's checker from a
-private temporary directory and checks its own source-bound theorem.
+bundled AST checker. Proof processes for one analysis import that build's
+checker from a shared private temporary directory. Each process checks its
+own source-bound theorem.
 
 ```sh
 export EFCT_EXPERIMENTAL_LEAN_BIN=/absolute/path/to/lean-4.31.0-linux/bin/lean

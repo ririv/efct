@@ -473,13 +473,18 @@ impl AnalysisEnvironment<'_> {
                 continue;
             }
             let signature = &self.signatures[&function.name];
-            if !matches!(signature.declaration, FunctionDeclaration::BoundedPure(_)) {
+            let inferred = &actual[&function.name];
+            if !matches!(
+                signature.declaration,
+                FunctionDeclaration::BoundedPure(_) | FunctionDeclaration::BoundedEffects(_)
+            ) && !(matches!(signature.declaration, FunctionDeclaration::InferredPure)
+                && inferred.contains_divergence())
+            {
                 continue;
             }
             let covers = |effect| {
                 validation::is_covered(effect, &signature.declared_effects, self.exceptions)
             };
-            let inferred = &actual[&function.name];
             if inferred.iter().all(covers) {
                 continue;
             }
@@ -490,7 +495,8 @@ impl AnalysisEnvironment<'_> {
                 self.source_modules,
                 self.externals,
             );
-            if !proof.ast_proves_totality() && !proof.ast_proves_raises(&signature.declared_effects)
+            if !proof.ast_proves_contract(&signature.declared_effects)
+                && !proof.ast_proves_totality()
             {
                 continue;
             }

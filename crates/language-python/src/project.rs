@@ -160,7 +160,17 @@ fn analyze(
             })
         })
         .collect();
-    let flattened = flatten_modules(modules.clone());
+    let mut flattened = flatten_modules(modules.clone());
+    if modules
+        .keys()
+        .any(|name| is_system_import(name) || name == "builtins")
+    {
+        // A project definition can occupy the same qualified name as a
+        // modeled system operation. The AST request omits system modules.
+        for function in &mut flattened.functions {
+            function.source_ast = None;
+        }
+    }
     // Capture original AST envelopes, before project name resolution rewrites HIR.
     let source_modules = crate::EXPERIMENTAL_LEAN_BIN.map(|_| {
         modules

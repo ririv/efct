@@ -17,7 +17,7 @@ inductive Kind where
   | intCallable (arity : Nat)
   | effectIntCallable (arity : Nat)
   | resultVariant (success : Bool) (payload : Kind)
-  | exception
+  | exception | opaque
   | range
   deriving BEq, ToExpr
 
@@ -101,7 +101,7 @@ def ExceptionKind.allowed (ordinary grouped : List ExceptionKind) : ExceptionKin
 
 inductive Failure where
   | raised (exception : ExceptionKind)
-  | console | loopLimit | fallthrough | invalidValue
+  | unallowedExternal | diverged | loopLimit | fallthrough | invalidValue
 
 abbrev Eval := Except Failure
 
@@ -111,6 +111,8 @@ inductive Key where
   | bytes (units : List Nat)
   | none
   deriving DecidableEq
+
+abbrev ExecutionPath := List Nat
 
 structure Inputs where
   integer : Nat → Int
@@ -125,6 +127,10 @@ structure Inputs where
   mapInteger : Nat → Key → Int
   mapUnits : Nat → Key → List Nat
   assertionsEnabled : Bool
+  externalResponse : ExecutionPath → Nat
+  externalInteger : ExecutionPath → Int
+  externalUnits : ExecutionPath → List Nat
+  importCached : ExecutionPath → Bool
 
 -- A closed view of the original Python AST over exact runtime data types.
 inductive Term where
@@ -162,8 +168,8 @@ inductive Term where
       (initial body next : Term)
   | whileFold (firstSlot count index : Nat) (ascending : Bool) (boundary : Int)
       (initial condition body next : Term)
-  | callSelf (arguments : Term)
-  | recursion (firstSlot count index : Nat) (ascending : Bool) (arguments body : Term)
+  | callRecursive (arguments : Term)
+  | recursion (firstSlot count index : Nat) (ascending : Bool) (phases : Nat) (arguments body : Term)
   | slot (index : Nat)
   | bind (index : Nat) (argument body : Term)
   | sequence (first next : Term)
@@ -177,13 +183,17 @@ inductive Term where
   | splitGroup (exceptionSlot matchedSlot residualSlot : Nat) (selectors : List ExceptionKind) (yes no : Term)
   | mergeGroup (residualSlot mergedSlot : Nat) (pending : List Nat) (yes no : Term)
   | handleException (index : Nat) (selectors : List ExceptionKind) (yes no : Term)
-  | console
+  | externalCall (permitted : Bool) (returns : Kind) (raises : List ExceptionKind)
+      (diverges : Bool) (arguments : Term)
+  | importModule (initializer : Term)
   | textMethod (method : TextMethod) (operand : Term)
   | callableParameter (slot : Nat)
   | function (firstSlot count : Nat) (body : Term)
   | invoke (callee arguments : Term)
   | assertionsEnabled
   | allowRaises (ordinary grouped : List ExceptionKind) (body : Term)
+  | allowDivergence (body : Term)
+  | diverge
   | loopLimit
   | fallthrough
   deriving ToExpr
@@ -193,7 +203,7 @@ inductive Value where
   | bool (value : Bool)
   | unit
   | result (success : Bool) (payload : Value)
-  | intCallable (run : List Int → Eval Int)
+  | intCallable (run : ExecutionPath → List Int → Eval Int)
   | frozenSet (elements : List Key)
   | mapping (entries : List (Key × Value))
   | symbolicMap (kind : Kind) (contains : Key → Bool) (integer : Key → Int) (units : Key → List Nat)
@@ -202,6 +212,7 @@ inductive Value where
   | variadic (kind : Kind) (length : Nat) (integer : Nat → Int) (units : Nat → List Nat)
   | range (start step : Int) (length : Nat)
   | exception (kind : ExceptionKind)
+  | opaque
 
 def Value.tupleElement (kind : Kind) (integer : Int) (units : List Nat) : Eval Value :=
   match kind with
@@ -210,6 +221,18 @@ def Value.tupleElement (kind : Kind) (integer : Int) (units : List Nat) : Eval V
   | .unit => .ok .unit
   | .sequence kind => .ok (.immutableSequence kind units)
   | _ => .error .invalidValue
+
+def externalResult (returns : Kind) (raises : List ExceptionKind) (diverges : Bool)
+    (integer : Int) (units : List Nat) (response : Nat) : Eval Value :=
+  match raises with
+  | [] =>
+    if diverges && response != 0 then .error .diverged
+    else match returns with
+      | .opaque => .ok .opaque
+      | kind => Value.tupleElement kind integer units
+  | caught :: rest =>
+    if response = 0 then .error (.raised (.withMessage caught units false))
+    else externalResult returns rest diverges integer units (response - 1)
 
 def Value.asKey : Value → Eval Key
   | .int value => .ok (.integer value)
@@ -278,8 +301,8 @@ def Value.textMethod (method : List Nat → List Nat) : Value → Eval Value
   | .immutableSequence .text units => .ok (.immutableSequence .text (method units))
   | _ => .error .invalidValue
 
-def Value.invoke (arguments : List Int) : Value → Eval Value
-  | .intCallable run => (run arguments).bind (fun value => .ok (.int value))
+def Value.invoke (path : ExecutionPath) (arguments : List Int) : Value → Eval Value
+  | .intCallable run => (run path arguments).bind (fun value => .ok (.int value))
   | _ => .error .invalidValue
 
 def Value.asInt : Value → Eval Int
@@ -440,6 +463,25 @@ theorem attemptIf (condition : Prop) [Decidable condition] (yes no : Eval α)
       (if condition then Eval.attempt success handler yes else Eval.attempt success handler no) := by
   by_cases holds : condition <;> simp [holds]
 
+def Eval.permitDivergence : Eval Value → Eval Value
+  | .error .diverged => .ok .unit
+  | result => result
+
+theorem permitDivergenceIf (condition : Prop) [Decidable condition]
+    (yes no : Eval Value) :
+    Eval.permitDivergence (if condition then yes else no) =
+      (if condition then yes.permitDivergence else no.permitDivergence) := by
+  by_cases holds : condition <;> simp [holds]
+
+theorem permitDiverged :
+    Eval.permitDivergence (.error .diverged) = .ok .unit := rfl
+
+theorem permitDivergenceOk (value : Value) :
+    Eval.permitDivergence (.ok value) = .ok value := rfl
+
+theorem attemptDiverged (success : α → Eval β) (handler : ExceptionKind → Eval β) :
+    Eval.attempt success handler (.error .diverged) = .error .diverged := rfl
+
 def Eval.iterate (step : Nat → Eval Value) : Nat → Eval Value
   | 0 => .ok .unit
   | n + 1 => (iterate step n).bind fun _ => (step n).bind fun _ => .ok .unit
@@ -473,17 +515,23 @@ theorem completedIterationAttempt (step : Nat → Eval Value) (count : Nat)
   exact done
 
 abbrev RecursiveArgs := List Int
-abbrev RecursiveCall (α : Type) := RecursiveArgs → Eval α
+abbrev RecursiveFrame := RecursiveArgs × ExecutionPath
+abbrev RecursiveCall (α : Type) := RecursiveFrame → Eval α
 
 def rank (index : Nat) (ascending : Bool) (boundary : Int) (arguments : RecursiveArgs) : Nat :=
   let value := arguments[index]?.getD 0
   (if ascending then boundary - value else value - boundary).toNat
 
-def Eval.callBelow (measure : RecursiveArgs → Nat) (previous : RecursiveArgs)
-    (next : RecursiveCall α) (arguments : RecursiveArgs) : Eval α :=
+def recursionMeasure (index : Nat) (ascending : Bool) (phases : Nat)
+    (arguments : RecursiveArgs) : Nat :=
+  if phases = 0 then rank index ascending 0 arguments
+  else phases * rank (index + 1) ascending 0 arguments + (arguments[0]?.getD 0).toNat
+
+def Eval.callBelow (measure : RecursiveFrame → Nat) (previous : RecursiveFrame)
+    (next : RecursiveCall α) (arguments : RecursiveFrame) : Eval α :=
   if measure arguments < measure previous then next arguments else .error .loopLimit
 
-def Eval.recurse (step : RecursiveCall α → RecursiveCall α) (measure : RecursiveArgs → Nat) :
+def Eval.recurse (step : RecursiveCall α → RecursiveCall α) (measure : RecursiveFrame → Nat) :
     Nat → RecursiveCall α
   | 0, _ => .error .loopLimit
   | fuel + 1, arguments => step (callBelow measure arguments (recurse step measure fuel)) arguments
@@ -491,10 +539,10 @@ def Eval.recurse (step : RecursiveCall α → RecursiveCall α) (measure : Recur
 -- An oracle stands for the exact results at smaller arguments. The step
 -- must finish for any such results, and can only query it at a smaller rank.
 theorem recurseCompleted [Inhabited α]
-    (step : RecursiveCall α → RecursiveCall α) (measure : RecursiveArgs → Nat)
-    (stepSafe : ∀ arguments (oracle : RecursiveArgs → α),
+    (step : RecursiveCall α → RecursiveCall α) (measure : RecursiveFrame → Nat)
+    (stepSafe : ∀ arguments (oracle : RecursiveFrame → α),
       (step (Eval.callBelow measure arguments (fun next => .ok (oracle next))) arguments).completed = true)
-    (fuel : Nat) (arguments : RecursiveArgs) (bound : measure arguments < fuel) :
+    (fuel : Nat) (arguments : RecursiveFrame) (bound : measure arguments < fuel) :
     (Eval.recurse step measure fuel arguments).completed = true := by
   induction fuel generalizing arguments with
   | zero => omega
@@ -518,13 +566,13 @@ theorem recurseCompleted [Inhabited α]
     rw [Eval.recurse, agrees]
     exact stepSafe arguments oracle
 
-def Eval.runRecursion (step : RecursiveCall Int → RecursiveCall Int) (measure : RecursiveArgs → Nat)
-    (arguments : RecursiveArgs) : Eval Value :=
+def Eval.runRecursion (step : RecursiveCall Int → RecursiveCall Int) (measure : RecursiveFrame → Nat)
+    (arguments : RecursiveFrame) : Eval Value :=
   (recurse step measure (measure arguments + 1) arguments).bind fun result => .ok (.int result)
 
-theorem completedRecursionBind (step : RecursiveCall Int → RecursiveCall Int) (measure : RecursiveArgs → Nat)
-    (arguments : RecursiveArgs) (next : Value → Eval α)
-    (stepSafe : ∀ arguments (oracle : RecursiveArgs → Int),
+theorem completedRecursionBind (step : RecursiveCall Int → RecursiveCall Int) (measure : RecursiveFrame → Nat)
+    (arguments : RecursiveFrame) (next : Value → Eval α)
+    (stepSafe : ∀ arguments (oracle : RecursiveFrame → Int),
       (step (Eval.callBelow measure arguments (fun next => .ok (oracle next))) arguments).completed = true)
     (done : ∀ result, (next (.int result)).completed = true) :
     Eval.completed ((Eval.runRecursion step measure arguments).bind next) = true := by
@@ -534,9 +582,9 @@ theorem completedRecursionBind (step : RecursiveCall Int → RecursiveCall Int) 
   | ok value => simpa only [bindOk] using done value
   | error failure => simp [result, Eval.completed] at finished
 
-theorem completedRecursion (step : RecursiveCall Int → RecursiveCall Int) (measure : RecursiveArgs → Nat)
-    (arguments : RecursiveArgs)
-    (stepSafe : ∀ arguments (oracle : RecursiveArgs → Int),
+theorem completedRecursion (step : RecursiveCall Int → RecursiveCall Int) (measure : RecursiveFrame → Nat)
+    (arguments : RecursiveFrame)
+    (stepSafe : ∀ arguments (oracle : RecursiveFrame → Int),
       (step (Eval.callBelow measure arguments (fun next => .ok (oracle next))) arguments).completed = true) :
     (Eval.runRecursion step measure arguments).completed = true := by
   unfold Eval.runRecursion
@@ -546,9 +594,9 @@ theorem completedRecursion (step : RecursiveCall Int → RecursiveCall Int) (mea
   | error failure => simp [result, Eval.completed] at finished
 
 theorem completedRecursionAttempt (step : RecursiveCall Int → RecursiveCall Int)
-    (measure : RecursiveArgs → Nat) (arguments : RecursiveArgs)
+    (measure : RecursiveFrame → Nat) (arguments : RecursiveFrame)
     (next : Value → Eval α) (handler : ExceptionKind → Eval α)
-    (stepSafe : ∀ arguments (oracle : RecursiveArgs → Int),
+    (stepSafe : ∀ arguments (oracle : RecursiveFrame → Int),
       (step (Eval.callBelow measure arguments (fun next => .ok (oracle next))) arguments).completed = true)
     (done : ∀ result, (next (.int result)).completed = true) :
     (Eval.attempt next handler (Eval.runRecursion step measure arguments)).completed = true := by
@@ -559,12 +607,12 @@ theorem completedRecursionAttempt (step : RecursiveCall Int → RecursiveCall In
   | error failure => simp [result, Eval.completed] at finished
 
 def Eval.finishLoop (step : RecursiveCall RecursiveArgs → RecursiveCall RecursiveArgs)
-    (measure : RecursiveArgs → Nat) (arguments : RecursiveArgs) : Eval RecursiveArgs :=
+    (measure : RecursiveFrame → Nat) (arguments : RecursiveFrame) : Eval RecursiveArgs :=
   recurse step measure (measure arguments + 1) arguments
 
 theorem completedLoopBind (step : RecursiveCall RecursiveArgs → RecursiveCall RecursiveArgs)
-    (measure : RecursiveArgs → Nat) (arguments : RecursiveArgs) (next : RecursiveArgs → Eval α)
-    (stepSafe : ∀ arguments (oracle : RecursiveArgs → RecursiveArgs),
+    (measure : RecursiveFrame → Nat) (arguments : RecursiveFrame) (next : RecursiveArgs → Eval α)
+    (stepSafe : ∀ arguments (oracle : RecursiveFrame → RecursiveArgs),
       (step (Eval.callBelow measure arguments (fun next => .ok (oracle next))) arguments).completed = true)
     (done : ∀ result, (next result).completed = true) :
     Eval.completed ((Eval.finishLoop step measure arguments).bind next) = true := by
@@ -667,26 +715,26 @@ def Relation.compareValues (relation : Relation) : Value → Value → Eval Valu
         .ok (.bool (relation.ordered (compareUnits left right)))
     | _, _, _ => .error .invalidValue
 
--- A successful evaluation returns normally without a modeled external effect.
--- Reaching a console operation deliberately stops the pure-normal evaluation.
+-- An execution path distinguishes independent external responses, including
+-- separate iterations or invocations of the same source operation.
 def Term.eval (input : Inputs) (locals : Nat → Eval Value)
-    (recursiveCall : RecursiveCall Int) : Term → Eval Value
+    (recursiveCall : RecursiveCall Int) (path : ExecutionPath) : Term → Eval Value
   | .integer value => .ok (.int value)
   | .boolean value => .ok (.bool value)
   | .unit => .ok .unit
   | .result success payload =>
-      (payload.eval input locals recursiveCall).bind fun value => .ok (.result success value)
-  | .resultPayload success value => (value.eval input locals recursiveCall).bind (Value.resultPayload success)
-  | .resultIsOk value => (value.eval input locals recursiveCall).bind Value.resultIsOk
+      (payload.eval input locals recursiveCall (0 :: path)).bind fun value => .ok (.result success value)
+  | .resultPayload success value => (value.eval input locals recursiveCall (0 :: path)).bind (Value.resultPayload success)
+  | .resultIsOk value => (value.eval input locals recursiveCall (0 :: path)).bind Value.resultIsOk
   | .setParameter index => .ok (.frozenSet (input.setElements index))
-  | .makeFrozenSet elements => (elements.eval input locals recursiveCall).bind Value.freeze
+  | .makeFrozenSet elements => (elements.eval input locals recursiveCall (0 :: path)).bind Value.freeze
   | .mapParameter kind mapSlot =>
       .ok (.symbolicMap kind (input.mapContains mapSlot) (input.mapInteger mapSlot) (input.mapUnits mapSlot))
   | .makeMap entries =>
-      ((entries.eval input locals recursiveCall).bind Value.asTuple).bind (buildMap [])
+      ((entries.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind (buildMap [])
   | .lookupKey mapping key =>
-      (mapping.eval input locals recursiveCall).bind fun mapping =>
-        ((key.eval input locals recursiveCall).bind Value.asKey).bind fun key =>
+      (mapping.eval input locals recursiveCall (0 :: path)).bind fun mapping =>
+        ((key.eval input locals recursiveCall (1 :: path)).bind Value.asKey).bind fun key =>
           mapping.lookupKey key
   | .parameter index => .ok (.int (input.integer index))
   | .sequenceParameter kind index => .ok (.immutableSequence kind (input.units index))
@@ -694,150 +742,161 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
   | .tupleParameter kind index =>
       .ok (.variadic kind (input.tupleLength index) (input.tupleInteger index) (input.tupleUnits index))
   | .concatenate left right =>
-      (left.eval input locals recursiveCall).bind fun lhs =>
-        (right.eval input locals recursiveCall).bind (Value.concatenate lhs)
-  | .unwrap operand => (operand.eval input locals recursiveCall).bind Value.unwrap
-  | .negate operand => ((operand.eval input locals recursiveCall).bind Value.asInt).bind fun value =>
+      (left.eval input locals recursiveCall (0 :: path)).bind fun lhs =>
+        (right.eval input locals recursiveCall (1 :: path)).bind (Value.concatenate lhs)
+  | .unwrap operand => (operand.eval input locals recursiveCall (0 :: path)).bind Value.unwrap
+  | .negate operand => ((operand.eval input locals recursiveCall (0 :: path)).bind Value.asInt).bind fun value =>
       .ok (.int (-value))
   | .arithmetic operator left right =>
-      ((left.eval input locals recursiveCall).bind Value.asInt).bind fun lhs =>
-        ((right.eval input locals recursiveCall).bind Value.asInt).bind fun rhs =>
+      ((left.eval input locals recursiveCall (0 :: path)).bind Value.asInt).bind fun lhs =>
+        ((right.eval input locals recursiveCall (1 :: path)).bind Value.asInt).bind fun rhs =>
           operator.eval lhs rhs
   | .compare relation left right =>
-      (left.eval input locals recursiveCall).bind fun lhs =>
-        (right.eval input locals recursiveCall).bind (relation.compareValues lhs)
+      (left.eval input locals recursiveCall (0 :: path)).bind fun lhs =>
+        (right.eval input locals recursiveCall (1 :: path)).bind (relation.compareValues lhs)
   | .branch condition yes no =>
-      ((condition.eval input locals recursiveCall).bind Value.asBool).bind fun truth =>
-        if truth then yes.eval input locals recursiveCall else no.eval input locals recursiveCall
+      ((condition.eval input locals recursiveCall (0 :: path)).bind Value.asBool).bind fun truth =>
+        if truth then yes.eval input locals recursiveCall (1 :: path) else no.eval input locals recursiveCall (2 :: path)
   | .emptyTuple => .ok (.tuple [])
   | .tupleCons head tail =>
-      (head.eval input locals recursiveCall).bind fun value =>
-        ((tail.eval input locals recursiveCall).bind Value.asTuple).bind fun rest =>
+      (head.eval input locals recursiveCall (0 :: path)).bind fun value =>
+        ((tail.eval input locals recursiveCall (1 :: path)).bind Value.asTuple).bind fun rest =>
           .ok (.tuple (value :: rest))
   | .subscript tuple index =>
-      (tuple.eval input locals recursiveCall).bind fun values =>
-        ((index.eval input locals recursiveCall).bind Value.asInt).bind fun offset =>
+      (tuple.eval input locals recursiveCall (0 :: path)).bind fun values =>
+        ((index.eval input locals recursiveCall (1 :: path)).bind Value.asInt).bind fun offset =>
           Value.subscript values offset
   | .tupleElement tuple position =>
-      ((tuple.eval input locals recursiveCall).bind Value.asTuple).bind fun values =>
+      ((tuple.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun values =>
         Value.atPosition values position
-  | .length value => (value.eval input locals recursiveCall).bind Value.length
-  | .sum value => (value.eval input locals recursiveCall).bind Value.sum
+  | .length value => (value.eval input locals recursiveCall (0 :: path)).bind Value.length
+  | .sum value => (value.eval input locals recursiveCall (0 :: path)).bind Value.sum
   | .append list item =>
-      ((list.eval input locals recursiveCall).bind Value.asTuple).bind fun values =>
-        (item.eval input locals recursiveCall).bind fun value => .ok (.tuple (values ++ [value]))
+      ((list.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun values =>
+        (item.eval input locals recursiveCall (1 :: path)).bind fun value => .ok (.tuple (values ++ [value]))
   | .range start stop step =>
-      ((start.eval input locals recursiveCall).bind Value.asInt).bind fun first =>
-        ((stop.eval input locals recursiveCall).bind Value.asInt).bind fun limit =>
-          ((step.eval input locals recursiveCall).bind Value.asInt).bind fun increment =>
+      ((start.eval input locals recursiveCall (0 :: path)).bind Value.asInt).bind fun first =>
+        ((stop.eval input locals recursiveCall (1 :: path)).bind Value.asInt).bind fun limit =>
+          ((step.eval input locals recursiveCall (2 :: path)).bind Value.asInt).bind fun increment =>
             makeRange first limit increment
   | .forEach iterator elementSlot body =>
-      (iterator.eval input locals recursiveCall).bind fun iterable =>
+      (iterator.eval input locals recursiveCall (0 :: path)).bind fun iterable =>
         iterable.iterationCount.bind fun count =>
           Eval.iterate (fun index => (iterable.iterationElement index).bind fun item =>
-            body.eval input (extend locals elementSlot item) recursiveCall) count
+            body.eval input (extend locals elementSlot item) recursiveCall (index :: 1 :: path)) count
   | .forFold iterator firstSlot slotCount elementSlot initial body next =>
-      (iterator.eval input locals recursiveCall).bind fun iterable =>
+      (iterator.eval input locals recursiveCall (0 :: path)).bind fun iterable =>
         iterable.iterationCount.bind fun count =>
-          ((initial.eval input locals recursiveCall).bind Value.asTuple).bind fun values =>
+          ((initial.eval input locals recursiveCall (1 :: path)).bind Value.asTuple).bind fun values =>
             (integers values).bind fun initial =>
               let step := fun index state => (iterable.iterationElement index).bind fun item =>
                 let stateLocals := recursiveLocals locals firstSlot slotCount state
                 let bodyLocals := extend stateLocals elementSlot item
-                ((body.eval input bodyLocals recursiveCall).bind Value.asTuple).bind integers
+                ((body.eval input bodyLocals recursiveCall (index :: 2 :: path)).bind Value.asTuple).bind integers
               (Eval.fold step initial count).bind fun state =>
-                next.eval input (recursiveLocals locals firstSlot slotCount state) recursiveCall
+                next.eval input (recursiveLocals locals firstSlot slotCount state) recursiveCall (3 :: path)
   | .whileFold firstSlot slotCount index ascending boundary initial condition body next =>
-      ((initial.eval input locals recursiveCall).bind Value.asTuple).bind fun values =>
+      ((initial.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun values =>
         (integers values).bind fun initial =>
-          let step := fun again state =>
-            let iterationLocals := recursiveLocals locals firstSlot slotCount state
-            ((condition.eval input iterationLocals recursiveCall).bind Value.asBool).bind fun test =>
+          let step := fun again (frame : RecursiveFrame) =>
+            let iterationLocals := recursiveLocals locals firstSlot slotCount frame.1
+            ((condition.eval input iterationLocals recursiveCall (0 :: frame.2)).bind Value.asBool).bind fun test =>
               if test then
-                ((body.eval input iterationLocals recursiveCall).bind Value.asTuple).bind fun values =>
-                  (integers values).bind again
-              else .ok state
-          (Eval.finishLoop step (rank index ascending boundary) initial).bind fun state =>
-            next.eval input (recursiveLocals locals firstSlot slotCount state) recursiveCall
-  | .callSelf arguments =>
-      ((arguments.eval input locals recursiveCall).bind Value.asTuple).bind fun arguments =>
+                ((body.eval input iterationLocals recursiveCall (1 :: frame.2)).bind Value.asTuple).bind fun values =>
+                  (integers values).bind fun state => again (state, 2 :: frame.2)
+              else .ok frame.1
+          (Eval.finishLoop step (fun frame => rank index ascending boundary frame.1) (initial, 1 :: path)).bind fun state =>
+            next.eval input (recursiveLocals locals firstSlot slotCount state) recursiveCall (2 :: path)
+  | .callRecursive arguments =>
+      ((arguments.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun arguments =>
         (integers arguments).bind fun args =>
-          (recursiveCall args).bind fun value => .ok (.int value)
-  | .recursion firstSlot count index ascending arguments body =>
-      ((arguments.eval input locals recursiveCall).bind Value.asTuple).bind fun arguments =>
+          (recursiveCall (args, 1 :: path)).bind fun value => .ok (.int value)
+  | .recursion firstSlot count index ascending phases arguments body =>
+      ((arguments.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun arguments =>
         (integers arguments).bind fun args =>
-          Eval.runRecursion
-            (fun call args => (body.eval input (recursiveLocals locals firstSlot count args) call).bind Value.asInt)
-            (rank index ascending 0) args
+          let step := fun call (frame : RecursiveFrame) =>
+            (body.eval input (recursiveLocals locals firstSlot count frame.1) call frame.2).bind Value.asInt
+          Eval.runRecursion step (fun frame => recursionMeasure index ascending phases frame.1) (args, 1 :: path)
   | .slot index => locals index
   | .bind index argument body =>
-      (argument.eval input locals recursiveCall).bind fun value =>
-        body.eval input (extend locals index value) recursiveCall
-  | .sequence first next => (first.eval input locals recursiveCall).bind fun _ => next.eval input locals recursiveCall
+      (argument.eval input locals recursiveCall (0 :: path)).bind fun value =>
+        body.eval input (extend locals index value) recursiveCall (1 :: path)
+  | .sequence first next => (first.eval input locals recursiveCall (0 :: path)).bind fun _ => next.eval input locals recursiveCall (1 :: path)
   | .attempt index action success handler =>
-      Eval.attempt (fun value => success.eval input (extend locals index value) recursiveCall)
-        (fun kind => handler.eval input (extend locals index (.exception kind)) recursiveCall)
-        (action.eval input locals recursiveCall)
+      Eval.attempt (fun value => success.eval input (extend locals index value) recursiveCall (1 :: path))
+        (fun kind => handler.eval input (extend locals index (.exception kind)) recursiveCall (2 :: path))
+        (action.eval input locals recursiveCall (0 :: path))
   | .exception kind => .ok (.exception kind)
   | .describedException kind message =>
-      (message.eval input locals recursiveCall).bind fun
+      (message.eval input locals recursiveCall (0 :: path)).bind fun
         | .immutableSequence .text units => .ok (.exception (.withMessage kind units kind.keyRepr))
         | _ => .error .invalidValue
   | .exceptionString value =>
-      (value.eval input locals recursiveCall).bind (Value.exceptionString (input.textMethod .repr))
+      (value.eval input locals recursiveCall (0 :: path)).bind (Value.exceptionString (input.textMethod .repr))
   | .raiseException term =>
-      (term.eval input locals recursiveCall).bind fun
+      (term.eval input locals recursiveCall (0 :: path)).bind fun
         | .exception kind => .error (.raised kind)
         | _ => .error .invalidValue
   | .exceptionGroup members =>
-      ((members.eval input locals recursiveCall).bind Value.asTuple).bind fun values =>
+      ((members.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun values =>
         (exceptionLeaves values).bind fun leaves => .ok (.exception (.group leaves))
   | .suppress exceptionSlot residualSlot selectors yes no =>
       ((locals exceptionSlot).bind Value.asException).bind fun exception =>
         match exception.suppress selectors with
-        | none => yes.eval input locals recursiveCall
-        | some residual => no.eval input (extend locals residualSlot (.exception residual)) recursiveCall
+        | none => yes.eval input locals recursiveCall (1 :: path)
+        | some residual => no.eval input (extend locals residualSlot (.exception residual)) recursiveCall (2 :: path)
   | .splitGroup exceptionSlot matchedSlot residualSlot selectors yes no =>
       ((locals exceptionSlot).bind Value.optionalException).bind fun
-        | none => no.eval input locals recursiveCall
+        | none => no.eval input locals recursiveCall (2 :: path)
         | some caught =>
           match caught.partition selectors with
           | (some matched, residual) =>
             let remaining := extend locals residualSlot (Value.fromException residual)
-            yes.eval input (extend remaining matchedSlot (.exception matched)) recursiveCall
-          | (none, _) => no.eval input locals recursiveCall
+            yes.eval input (extend remaining matchedSlot (.exception matched)) recursiveCall (1 :: path)
+          | (none, _) => no.eval input locals recursiveCall (2 :: path)
   | .mergeGroup residualSlot mergedSlot pending yes no =>
       ((locals residualSlot).bind Value.optionalException).bind fun residual =>
         (loadExceptions locals pending).bind fun pending =>
           match ExceptionKind.merge (residual.toList ++ pending) with
-          | none => yes.eval input locals recursiveCall
-          | some caught => no.eval input (extend locals mergedSlot (.exception caught)) recursiveCall
+          | none => yes.eval input locals recursiveCall (1 :: path)
+          | some caught => no.eval input (extend locals mergedSlot (.exception caught)) recursiveCall (2 :: path)
   | .handleException index selectors yes no =>
       match locals index with
       | .ok (.exception kind) =>
-          if selectors.any kind.matches then yes.eval input locals recursiveCall else no.eval input locals recursiveCall
+          if selectors.any kind.matches then yes.eval input locals recursiveCall (1 :: path) else no.eval input locals recursiveCall (2 :: path)
       | _ => .error .invalidValue
-  | .console => .error .console
+  | .externalCall permitted returns raises diverges arguments =>
+      (arguments.eval input locals recursiveCall (0 :: path)).bind fun _ =>
+        if permitted then
+          let callPath := 1 :: path
+          externalResult returns raises diverges (input.externalInteger callPath)
+            (input.externalUnits callPath) (input.externalResponse callPath)
+        else .error .unallowedExternal
+  | .importModule initializer =>
+      if input.importCached (0 :: path) then .ok .unit
+      else initializer.eval input locals recursiveCall (1 :: path)
   | .textMethod method operand =>
-      (operand.eval input locals recursiveCall).bind (Value.textMethod (input.textMethod method))
-  | .callableParameter index => .ok (.intCallable (fun args => .ok (input.intCallable index args)))
-  | .function firstSlot count body => .ok (.intCallable fun args =>
+      (operand.eval input locals recursiveCall (0 :: path)).bind (Value.textMethod (input.textMethod method))
+  | .callableParameter index => .ok (.intCallable (fun _ args => .ok (input.intCallable index args)))
+  | .function firstSlot count body => .ok (.intCallable fun callPath args =>
       let bound := recursiveLocals locals firstSlot count args
-      (body.eval input bound (fun _ => .error .loopLimit)).bind Value.asInt)
+      (body.eval input bound (fun _ => .error .loopLimit) callPath).bind Value.asInt)
   | .invoke callee arguments =>
-      (callee.eval input locals recursiveCall).bind fun callee =>
-        ((arguments.eval input locals recursiveCall).bind Value.asTuple).bind fun arguments =>
-          (integers arguments).bind fun args => callee.invoke args
+      (callee.eval input locals recursiveCall (0 :: path)).bind fun callee =>
+        ((arguments.eval input locals recursiveCall (1 :: path)).bind Value.asTuple).bind fun arguments =>
+          (integers arguments).bind fun args => callee.invoke (2 :: path) args
   | .assertionsEnabled => .ok (.bool input.assertionsEnabled)
   | .allowRaises ordinary grouped body =>
       Eval.attempt Except.ok
         (fun caught => if caught.allowed ordinary grouped then .ok .unit else .error (.raised caught))
-        (body.eval input locals recursiveCall)
+        (body.eval input locals recursiveCall (0 :: path))
+  | .allowDivergence body => (body.eval input locals recursiveCall (0 :: path)).permitDivergence
+  | .diverge => .error .diverged
   | .loopLimit => .error .loopLimit
   | .fallthrough => .error .fallthrough
 
 def Total (program : Term) : Prop :=
-  ∀ input : Inputs, (program.eval input (fun _ => .error .invalidValue) (fun _ => .error .loopLimit)).completed = true
+  ∀ input : Inputs, (program.eval input (fun _ => .error .invalidValue) (fun _ => .error .loopLimit) []).completed = true
 
 private def decodeArithmetic : String → Except String Arithmetic
   | "add" => pure .add
@@ -1022,15 +1081,16 @@ private def parameters (records : Records) (function : Json) : Except String (Li
 
 -- A syntactic ranking candidate only guides the proof. The kernel checks
 -- a strict decrease on all reachable recursive calls, including reassignment.
-private partial def directCalls (name : String) (json : Json) : List (List Json) :=
+private partial def callSites (json : Json) : List (Json × List Json) :=
   match json with
   | .obj fields =>
     let here := do
       guard ((kindOf json).toOption == some "call")
-      guard (((json.getObjVal? "callee").bind loadedName).toOption == some name)
-      (json.getObjValAs? (List Json) "arguments").toOption
-    here.toList ++ fields.toList.flatMap (fun (_, value) => directCalls name value)
-  | .arr elements => elements.toList.flatMap (directCalls name)
+      let callee ← (json.getObjVal? "callee").toOption
+      let arguments ← (json.getObjValAs? (List Json) "arguments").toOption
+      some (callee, arguments)
+    here.toList ++ fields.toList.flatMap (fun (_, value) => callSites value)
+  | .arr elements => elements.toList.flatMap callSites
   | _ => []
 
 private partial def integerLiteral (expression : Json) : Option Int := do
@@ -1074,7 +1134,8 @@ private partial def testsName (name : String) (json : Json) : Bool :=
 
 private def recursionRank (name : String) (formals : List (String × Kind)) (result : Kind)
     (body : List Json) : Option (Nat × Bool) := do
-  let calls := body.flatMap (directCalls name)
+  let calls := (body.flatMap callSites).filterMap fun (callee, arguments) =>
+    if (loadedName callee).toOption == some name then some arguments else none
   guard (!calls.isEmpty && formals.all (fun (_, kind) => kind == .int) && result == .int)
   let candidates := formals.zipIdx.filterMap fun ((parameter, _), index) => do
     let directions := calls.filterMap fun args => args[index]? >>= rankDirection parameter
@@ -1130,7 +1191,7 @@ private def symbolicValue (fuel : Nat) (kind : Kind) : StateM Nat Term := do
     let index ← get
     modify (· + 1)
     return .callableParameter index
-  | .never | .exception | .range | .localList _ _ | .effectIntCallable _ => pure .fallthrough
+  | .never | .exception | .opaque | .range | .localList _ _ | .effectIntCallable _ => pure .fallthrough
   | .tuple members => do
     let terms ← members.mapM (symbolicValue fuel)
     return tupleTerms terms
@@ -1157,15 +1218,21 @@ private def moduleItems (source : String) : Except String (List Json) := do
 
 private inductive Binding where
   | function (definition : Json)
+  | constant (definition : Json)
   | class (definition : Json)
   | importedName (moduleName name : String)
   | importedModule (moduleName : String)
   | builtinLen
   | builtinSum
   | builtinStr
+  | builtinPrint
+  | builtinOpen
   | builtinFrozenSet
   | builtinRange
   | other
+
+private def modeledModules : List String :=
+  ["efct", "__future__", "typing", "contextlib", "builtins", "dataclasses", "io", "os", "random", "time"]
 
 private def recordFields (definition : Json) : Except String (List Json) := do
   unless (← definition.getObjValAs? (List Json) "bases").isEmpty &&
@@ -1202,6 +1269,9 @@ private def globalBinding (items : List Json) (sources : Json) (name : String) :
     | "function" =>
       if (← item.getObjValAs? String "name") == name then
         bindings := Binding.function item :: bindings
+    | "annotated_assignment" =>
+      if (← storedName (← item.getObjVal? "target")) == name then
+        bindings := Binding.constant item :: bindings
     | "class" =>
       let parents ← item.getObjValAs? (List Json) "bases"
       let body ← item.getObjValAs? (List Json) "body"
@@ -1223,8 +1293,7 @@ private def globalBinding (items : List Json) (sources : Json) (name : String) :
         let importedName ← imported.getObjValAs? String "name"
         let alias ← imported.getObjValAs? (Option String) "alias"
         let moduleName ← if fromImport then item.getObjValAs? String "module" else pure importedName
-        unless ["efct", "__future__", "typing", "contextlib", "builtins", "dataclasses"].contains moduleName
-            || (sources.getObjVal? moduleName).isOk do
+        unless modeledModules.contains moduleName || (sources.getObjVal? moduleName).isOk do
           throw "Unsupported import in callable AST module"
         if importedName == "*" then
           throw "Star imports are unsupported"
@@ -1306,11 +1375,16 @@ private structure Context where
   builtinLen : Bool
   builtinSum : Bool
   builtinStr : Bool
+  builtinPrint : Bool
+  allowedExternal : List String
+  registeredSymbols : List String
+  apiOperations : List Json
   builtinFrozenSet : Bool
   builtinRange : Bool
   builtinExceptions : Bool
   currentException : Option Nat := none
   recursive : Bool := false
+  recursiveGroup : List ((String × String) × Nat) := []
   listMutations : Bool := true
 
 private def Context.bindLocal (context : Context) (name : String) (kind : Kind) : Context :=
@@ -1380,6 +1454,9 @@ private def resolveTarget (context : Context) (callee : Json) :
         if name == "len" && context.builtinLen then pure (none, name, Binding.builtinLen)
         else if name == "sum" && context.builtinSum then pure (none, name, Binding.builtinSum)
         else if name == "str" && context.builtinStr then pure (none, name, Binding.builtinStr)
+        else if name == "print" && context.builtinPrint then pure (none, name, Binding.builtinPrint)
+        else if name == "open" && !context.registeredSymbols.contains name then
+          pure (none, name, Binding.builtinOpen)
         else if name == "frozenset" && context.builtinFrozenSet then pure (none, name, Binding.builtinFrozenSet)
         else if name == "range" && context.builtinRange then pure (none, name, Binding.builtinRange)
         else throw "Unknown global call target"
@@ -1391,6 +1468,24 @@ private def resolveTarget (context : Context) (callee : Json) :
       pure (some moduleName, ← callee.getObjValAs? String "name", Binding.other)
     | _ => throw "Unsupported call target"
   return (moduleName, name, binding)
+
+private def globalDefinition (context : Context) (moduleName : Option String) (name : String)
+    (binding : Binding) : Except String (Context × Option Binding) := do
+  let some moduleName := moduleName | return (context, some binding)
+  let items ← moduleItems (← context.projectSources.getObjValAs? String moduleName)
+  let records ← recordKinds moduleName items context.projectSources
+  return ({ context with moduleName, items, records }, ← globalBinding items context.projectSources name)
+
+private def literalConstant (fuel : Nat) (expression : Json) : Bool := Id.run do
+  let fuel + 1 := fuel | return false
+  match (kindOf expression).toOption with
+  | some "constant" => return true
+  | some "tuple" =>
+    return ((expression.getObjValAs? (List Json) "elements").toOption.any
+      (fun items => items.all (literalConstant fuel)))
+  | some "unary" =>
+    return (integerLiteral expression).isSome
+  | _ => return false
 
 private def assignmentName (statement : Json) : Except String String := do
   let target ← if (← kindOf statement) == "assign" then do
@@ -1454,6 +1549,47 @@ private def builtinException (context : Context) (name : String) : Except String
   | "ValueError" => pure .value
   | "TypeError" => pure .typeError
   | _ => throw "Unsupported exception selector"
+
+private def apiKind : String → Except String Kind
+  | "none" => pure .unit
+  | "bool" => pure .bool
+  | "int" => pure .int
+  | "str" => pure (.sequence .text)
+  | "bytes" => pure (.sequence .bytes)
+  | "opaque" => pure .opaque
+  | _ => throw "Unsupported API value type"
+
+private def decodeApiCall (context : Context) (moduleName : String) (name : String)
+    (callee : Json) (args : List Json) (values : List (Kind × Term)) :
+    Except String (Option (Kind × Term)) := do
+  let key := moduleName ++ "." ++ name
+  if (context.projectSources.getObjVal? moduleName).isOk then return none
+  if context.registeredSymbols.contains key ||
+      (loadedName callee).toOption.any context.registeredSymbols.contains then
+    throw "A registered external function overrides the API binding"
+  let matching := context.apiOperations.filter (fun operation =>
+    (operation.getObjValAs? String "name").toOption == some key)
+  if matching.isEmpty then return none
+  for operation in matching do
+    let kinds ← (← operation.getObjValAs? (List String) "parameters").mapM apiKind
+    if kinds != values.map Prod.fst then continue
+    if let some mode ← operation.getObjValAs? (Option Json) "mode" then
+      let parameter ← mode.getObjValAs? Nat "parameter"
+      let some arg := args[parameter]? | throw "Missing API mode"
+      unless (← kindOf arg) == "constant" do throw "Expected a literal API mode"
+      let literal ← arg.getObjVal? "value"
+      unless (← kindOf literal) == "str" do throw "Expected a string API mode"
+      let accepted ← mode.getObjValAs? (List String) "literals"
+      unless accepted.contains (← literal.getObjValAs? String "value") do continue
+    let result ← apiKind (← operation.getObjValAs? String "returns")
+    let effects ← operation.getObjValAs? (List String) "external"
+    let permitted := effects.all context.allowedExternal.contains
+    let raises ← (← operation.getObjValAs? (List String) "raises").mapM fun name => do
+      let ["builtins", builtin] := name.splitOn "." | throw "Unsupported API exception"
+      builtinException context builtin
+    let diverges ← operation.getObjValAs? Bool "diverges"
+    return some (result, .externalCall permitted result raises diverges (tupleTerms (values.map Prod.snd)))
+  throw "Arguments do not match a modeled API signature"
 
 private def exceptionClass (fuel : Nat) (context : Context) (expression : Json) :
     Except String ExceptionKind := do
@@ -1600,6 +1736,98 @@ private def memberKind (members : List Kind) (index : Term) : Except String Kind
     throw "Dynamic tuple indices require homogeneous elements"
   return first
 
+private abbrev FunctionKey := String × String
+
+private structure RecursionMember where
+  scope : Context
+  key : FunctionKey
+  formals : List (String × Kind)
+  body : List Json
+  calls : List (FunctionKey × List Json)
+
+private def recursionMember (scope : Context) (name : String) (definition : Json) :
+    Except String RecursionMember := do
+  let formals ← parameters scope.records definition
+  let result ← annotation scope.records 8 (← definition.getObjVal? "returns")
+  unless result == .int && formals.all (fun (_, kind) => kind == .int) do
+    throw "Expected an integer recursion member"
+  let body ← definition.getObjValAs? (List Json) "body"
+  let locals ← localNames 32 body
+  let scope := { scope with localNames := formals.map Prod.fst ++ locals }
+  let calls := (body.flatMap callSites).filterMap fun (callee, arguments) => do
+    let (moduleName, target, binding) ← (resolveTarget scope callee).toOption
+    let globalFunction := match binding with
+      | .function _ => true
+      | .other => moduleName.any (fun moduleName => (scope.projectSources.getObjVal? moduleName).isOk)
+      | _ => false
+    if globalFunction then some ((moduleName.getD scope.moduleName, target), arguments) else none
+  return { scope, key := (scope.moduleName, name), formals, body, calls }
+
+private def loadRecursionMember (scope : Context) (key : FunctionKey) :
+    Except String RecursionMember := do
+  let (moduleName, name) := key
+  let scope ← if scope.moduleName == moduleName then pure scope else do
+    let items ← moduleItems (← scope.projectSources.getObjValAs? String moduleName)
+    let records ← recordKinds moduleName items scope.projectSources
+    pure { scope with moduleName, items, records }
+  let some (.function definition) ← globalBinding scope.items scope.projectSources name
+    | throw "Expected a project function"
+  recursionMember scope name definition
+
+-- Compute the component containing the entry. A missing member is never
+-- assumed to terminate. Any call to it must still be decoded and proved.
+private def mutualComponent (entry : RecursionMember) : List RecursionMember := Id.run do
+  let mut reachable := [entry]
+  let mut seen := [entry.key]
+  let mut pending := entry.calls.map Prod.fst
+  for _ in [:24] do
+    let targets := pending.eraseDups.filter (fun key => !seen.contains key)
+    if targets.isEmpty then break
+    if seen.length + targets.length > 24 then return []
+    seen := seen ++ targets
+    let loaded := targets.filterMap (fun target => (loadRecursionMember entry.scope target).toOption)
+    reachable := reachable ++ loaded
+    pending := loaded.flatMap (fun member => member.calls.map Prod.fst)
+  let mut component := [entry.key]
+  for _ in [:reachable.length] do
+    let predecessors := reachable.filterMap fun member =>
+      if !component.contains member.key && member.calls.any (fun (target, _) => component.contains target)
+      then some member.key else none
+    if predecessors.isEmpty then break
+    component := component ++ predecessors
+  return reachable.filter (fun member => component.contains member.key)
+
+private def mutualRank (members : List RecursionMember) : Nat × Bool := Id.run do
+  let keys := members.map (·.key)
+  let width := members.foldl (fun count member => min count member.formals.length) 16
+  let candidates := (List.range width).flatMap fun index =>
+    let directions := members.flatMap fun member =>
+      let parameter := member.formals[index]?.map Prod.fst |>.getD ""
+      member.calls.filterMap fun (target, arguments) =>
+        if keys.contains target then arguments[index]? >>= rankDirection parameter else none
+    [false, true].map fun direction =>
+      ((index, direction), (directions.filter (· == direction)).length)
+  let best := candidates.foldl (fun best candidate =>
+    if candidate.2 > best.2 then candidate else best) ((0, false), 0)
+  return best.1
+
+-- Calls that pass the ranking argument unchanged go to a lower phase.
+-- The order is a proof hint; the checked measure also covers the other edges.
+private def orderPhases (members : List RecursionMember) (index : Nat) : List RecursionMember := Id.run do
+  let mut remaining := members
+  let mut ordered := []
+  for _ in [:members.length] do
+    let keys := remaining.map (·.key)
+    let leaf := remaining.find? fun member =>
+      let parameter := member.formals[index]?.map Prod.fst
+      !(member.calls.any fun (target, arguments) =>
+        keys.contains target && parameter.isSome &&
+          (arguments[index]? >>= fun arg => (loadedName arg).toOption) == parameter)
+    let some member := leaf | return ordered ++ remaining
+    ordered := ordered ++ [member]
+    remaining := remaining.filter (fun other => other.key != member.key)
+  return ordered
+
 mutual
 private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     Except String (Kind × Term) := do
@@ -1628,17 +1856,14 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let name ← loadedName json
     if let some value := context.symbols.lookup name then return value
     let (moduleName, name, binding) ← resolveTarget context json
-    let module := moduleName.getD context.moduleName
-    let (items, definition) ← match moduleName with
-      | none => pure (context.items, some binding)
-      | some module => do
-        let items ← moduleItems (← context.projectSources.getObjValAs? String module)
-        pure (items, ← globalBinding items context.projectSources name)
+    let (scope, definition) ← globalDefinition context moduleName name binding
+    if let some (.constant value) := definition then return ← decodeConstant scope fuel value
     let some (.function function) := definition | throw "Expected a project function value"
-    let key := (module, name)
+    let key := (scope.moduleName, name)
     if context.activeFunctions.contains key || context.activeFunctions.length >= 5 then
       throw "Recursive callback reference"
-    let records ← if moduleName.isNone then pure context.records else recordKinds module items context.projectSources
+    let records := scope.records
+    let items := scope.items
     let formals ← parameters records function
     let kind ← annotation records 8 (← function.getObjVal? "returns")
     unless formals.all (fun (_, parameter) => parameter == .int) && kind == .int do
@@ -1648,7 +1873,7 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let body := match ranking with
       | some (index, ascending) =>
         let arguments := (List.range formals.length).map (fun index => Term.slot (firstSlot + index))
-        Term.recursion firstSlot formals.length index ascending (tupleTerms arguments) body
+        Term.recursion firstSlot formals.length index ascending 0 (tupleTerms arguments) body
       | none => body
     return (.intCallable formals.length, .function firstSlot formals.length body)
   | "tuple" =>
@@ -1660,6 +1885,9 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let values ← elements.mapM (decodeTerm context fuel)
     return (.tuple (values.map Prod.fst), (values.map Prod.snd).foldr Term.tupleCons .emptyTuple)
   | "attribute" =>
+    if let .ok (some moduleName, name, binding) := resolveTarget context json then
+      if let .ok (scope, some (.constant value)) := globalDefinition context (some moduleName) name binding then
+        return ← decodeConstant scope fuel value
     unless (← json.getObjValAs? String "context") == "load" do
       throw "Expected a record field read"
     let (kind, value) ← child "value"
@@ -1760,6 +1988,13 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
         if let .ok (.sequence .text, receiver) := decodeTerm context fuel receiver then
           return (.sequence .text, .textMethod (if method == "strip" then .strip else .lower) receiver)
     let (importModule, name, binding) ← resolveTarget context callee
+    if let .builtinPrint := binding then
+      return (.unit, .externalCall (context.allowedExternal.contains "console") .unit [.os, .value]
+        false (tupleTerms (values.map Prod.snd)))
+    if let .builtinOpen := binding then
+      let some operation ← decodeApiCall context "io" "open" callee args values
+        | throw "Unsupported builtin open arguments"
+      return operation
     if let .builtinLen := binding then
       let [(kind, value)] := values | throw "Expected one argument to len"
       match kind with
@@ -1794,6 +2029,9 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
         | [start, stop, step] => pure (Term.range start stop step)
         | _ => throw "Expected one to three range arguments"
       return (.range, program)
+    if let some moduleName := importModule then
+      if let some operation ← decodeApiCall context moduleName name callee args values then
+        return operation
     if importModule == some "efct" && !(context.projectSources.getObjVal? "efct").isOk then
       if ["Ok", "Err"].contains name then
         let [(kind, value)] := values | throw "Expected one Result payload"
@@ -1824,19 +2062,59 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     unless values.length == formals.length do
       throw "Expected every argument explicitly"
     let arguments ← (values.zip formals).mapM fun (value, (_, kind)) => expect kind value
+    if let some phase := context.recursiveGroup.lookup key then
+      return (.int, .callRecursive (tupleTerms (.integer (Int.ofNat phase) :: arguments)))
     if context.recursive && context.activeFunctions.head? == some key then
-      return (.int, .callSelf (tupleTerms arguments))
+      return (.int, .callRecursive (tupleTerms arguments))
     if context.activeFunctions.contains key || context.activeFunctions.length >= 5 then
       throw "Recursive or deeply nested call"
     let firstSlot := context.nextSlot + 16
     let kind ← annotation records 8 (← function.getObjVal? "returns")
+    let calleeScope := { context with moduleName, items, records }
+    if let .ok entry := recursionMember calleeScope name function then
+      if let some program ← decodeMutual entry firstSlot arguments fuel then
+        return (.int, program)
     let (body, ranking) ← decodeCallee context key items records function formals firstSlot kind fuel
     if let some (index, ascending) := ranking then
-      return (kind, .recursion firstSlot formals.length index ascending (tupleTerms arguments) body)
+      return (kind, .recursion firstSlot formals.length index ascending 0 (tupleTerms arguments) body)
     let program := arguments.zipIdx.foldr (fun (arg, index) body =>
       Term.bind (firstSlot + index) arg body) body
     return (kind, program)
   | _ => throw "Unsupported AST expression"
+
+private partial def decodeConstant (scope : Context) (fuel : Nat) (definition : Json) :
+    Except String (Kind × Term) := do
+  let expression ← definition.getObjVal? "value"
+  unless literalConstant fuel expression do throw "Expected an immutable literal constant"
+  let value ← decodeTerm scope fuel expression
+  let kind ← annotation scope.records 8 (← definition.getObjVal? "annotation")
+  return (kind, ← expect kind value)
+
+private partial def decodeMutual (entry : RecursionMember) (firstSlot : Nat)
+    (arguments : List Term) (fuel : Nat) : Except String (Option Term) := do
+  let component := mutualComponent entry
+  unless component.length > 1 && component.length <= 5 do return none
+  let (index, ascending) := mutualRank component
+  let ordered := orderPhases component index
+  let group := ordered.zipIdx.map fun (member, phase) => (member.key, phase)
+  let some initial := group.lookup entry.key | throw "Missing entry phase"
+  let width := ordered.foldl (fun count member => max count member.formals.length) 0
+  let bodies ← ordered.zipIdx.mapM fun (member, phase) => do
+    let scope := { member.scope with
+      symbols := slotSymbols member.formals (firstSlot + 1)
+      nextSlot := firstSlot + width + 1
+      activeFunctions := (group.map Prod.fst) ++ entry.scope.activeFunctions
+      currentException := none
+      recursive := false
+      recursiveGroup := group }
+    let body ← decodeBlock scope .int fuel member.body (functionExit .int)
+    return (phase, body)
+  -- Only the generated entry and recursive calls can supply a phase. The
+  -- default arm extends the step to arbitrary frames in the induction.
+  let dispatch := bodies.foldr (fun (phase, body) rest =>
+    .branch (.compare .equal (.slot firstSlot) (.integer (Int.ofNat phase))) body rest) (.integer 0)
+  return some (.recursion firstSlot (width + 1) index ascending ordered.length
+    (tupleTerms (.integer (Int.ofNat initial) :: arguments)) dispatch)
 
 private partial def decodeCallee (context : Context) (key : String × String)
     (items : List Json) (records : Records) (function : Json) (formals : List (String × Kind))
@@ -1856,6 +2134,7 @@ private partial def decodeCallee (context : Context) (key : String × String)
     activeFunctions := key :: context.activeFunctions
     currentException := none
     recursive := ranking.isSome
+    recursiveGroup := []
   }
   return (← decodeBlock callee kind fuel body (functionExit kind), ranking)
 
@@ -2018,6 +2297,12 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
           iteration finished)
       return ← flow.bindAction context fuel value iterations
     let condition ← statement.getObjVal? "condition"
+    let literalTrue := (kindOf condition).toOption == some "constant" &&
+      (condition.getObjVal? "value").toOption.any (fun value =>
+        (kindOf value).toOption == some "bool" &&
+        (value.getObjValAs? Bool "value").toOption == some true)
+    if literalTrue && body.all (fun stmt => (kindOf stmt).toOption.any (["pass", "continue"].contains ·)) then
+      return .diverge
     if flow.onRaise.isNone then
       if let some (name, ascending, boundary) := whileRanking condition then
         let compiled := decodeRankedWhile context kind fuel body condition name ascending boundary exhausted
@@ -2137,10 +2422,9 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
       return ← flow.bindAction context fuel (.append list item) (← next updated fuel)
     let isPrint := (kindOf value).toOption == some "call"
       && ((value.getObjVal? "callee").bind loadedName).toOption == some "print"
-    if isPrint then
-      -- Even evaluation of a print argument is outside this branch's proof
-      -- if the program cannot reach the statement at all.
-      return .console
+    if isPrint && !context.allowedExternal.contains "console" then
+      -- Keep unsupported arguments in unreachable print statements opaque.
+      return .externalCall false .unit [] false .unit
     let (_, first) ← decodeTerm context 32 value
     if flow.onRaise.isNone then return .sequence first (← next context fuel)
     flow.bindAction context fuel first (← next { context with nextSlot := context.nextSlot + 1 } fuel)
@@ -2251,11 +2535,75 @@ private partial def decodeHandlers (context : Context) (kind : Kind) (fuel : Nat
     (← handler.getObjValAs? (List Json) "body") (exit.afterContext leave)
   if (← kindOf handler) == "bare" then return recovery
   return .handleException slot selectors recovery (← decodeHandlers context kind fuel rest exit slot)
+-- Use the prefix visible at each top-level expression. Declarations accepted
+-- here are inert in the EFCT module model; their bindings become visible
+-- after definition. An imported initializer can instead already be cached.
+private partial def decodeInitializer (context : Context) (items : List Json)
+    (active : List String) (fuel : Nat) : Except String Term := do
+  let fuel + 1 := fuel | throw "Module initialization is too deep"
+  let mut priorItems := []
+  let mut actions := []
+  for item in items do
+    let visible := priorItems.reverse
+    let records ← recordKinds context.moduleName visible context.projectSources
+    let scope := { context with items := visible, records }
+    match ← kindOf item with
+    | "statement" =>
+      let statement ← item.getObjVal? "statement"
+      match ← kindOf statement with
+      | "assign" =>
+        unless (← assignmentName statement) == "_efct" do throw "Unexpected module assignment"
+        priorItems := item :: priorItems
+      | "expression" =>
+        actions := (← decodeBlock scope .unit 32 [statement] (functionExit .unit)) :: actions
+      | "pass" => pure ()
+      | _ => throw "Unsupported module initializer statement"
+    | "annotated_assignment" =>
+      let _ ← decodeConstant scope 32 item
+      priorItems := item :: priorItems
+    | "function" =>
+      let arguments ← item.getObjVal? "parameters"
+      unless (← arguments.getObjValAs? (List Json) "defaults").isEmpty &&
+          (← arguments.getObjValAs? (List Json) "keyword_defaults").all (· == .null) do
+        throw "A default expression is evaluated during module initialization"
+      let _ ← parameters scope.records item
+      let _ ← annotation scope.records 8 (← item.getObjVal? "returns")
+      priorItems := item :: priorItems
+    | "class" =>
+      let _ ← globalBinding (scope.items ++ [item]) context.projectSources
+        (← item.getObjValAs? String "name")
+      priorItems := item :: priorItems
+    | "import" | "import_from" =>
+      let fromImport := (← kindOf item) == "import_from"
+      if fromImport then
+        unless (← item.getObjValAs? Nat "level") == 0 do throw "Relative module initialization import"
+      for binding in ← item.getObjValAs? (List Json) "names" do
+        let name ← binding.getObjValAs? String "name"
+        unless name != "*" do throw "Star module initialization import"
+        let moduleName ← if fromImport then item.getObjValAs? String "module" else pure name
+        let mut path := ""
+        for part in moduleName.splitOn "." do
+          path := if path.isEmpty then part else path ++ "." ++ part
+          if modeledModules.contains path then
+            unless !(context.projectSources.getObjVal? path).isOk do
+              throw "A modeled system module is shadowed"
+            continue
+          if active.contains path then throw "Cyclic module initialization"
+          let items ← moduleItems (← context.projectSources.getObjValAs? String path)
+          let records ← recordKinds path items context.projectSources
+          let imported := { context with
+            moduleName := path, items, records, symbols := [], localNames := [], nextSlot := 16 }
+          let initializer ← decodeInitializer imported items (path :: active) fuel
+          actions := Term.importModule initializer :: actions
+      priorItems := item :: priorItems
+    | _ => throw "Unsupported module initializer item"
+  return actions.foldl (fun next action => .sequence action next) .unit
+
 end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 10 do
+  unless (← request.getObjValAs? Nat "version") == 12 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"
@@ -2264,52 +2612,73 @@ private def decodeProgram (payload : String) : Except String Term := do
     | some ast => pure ast
     | none => projectSources.getObjValAs? String moduleName
   let items ← moduleItems ast
-  let functions := items.filter fun item =>
-    (kindOf item).toOption == some "function" && (item.getObjVal? "span").toOption == some span
-  let [function] := functions | throw "Expected a unique source function"
   let records ← recordKinds moduleName items projectSources
-  let formals ← parameters records function
-  let name ← function.getObjValAs? String "name"
-  let build : StateM Nat Symbols := formals.mapM fun (parameter, kind) => do
-    return (parameter, (kind, ← symbolicValue 40 kind))
-  let (symbols, _) := build.run 0
-  let builtinLen ← request.getObjValAs? Bool "builtin_len"
-  let builtinSum ← request.getObjValAs? Bool "builtin_sum"
-  let builtinStr ← request.getObjValAs? Bool "builtin_str"
-  let builtinFrozenSet ← request.getObjValAs? Bool "builtin_frozen_set"
-  let builtinRange ← request.getObjValAs? Bool "builtin_range"
-  let builtinExceptions ← request.getObjValAs? Bool "builtin_exceptions"
-  let body ← function.getObjValAs? (List Json) "body"
-  let names ← localNames 32 body
-  let kind ← annotation records 8 (← function.getObjVal? "returns")
-  let ranking := recursionRank name formals kind body
   let context : Context := {
-    moduleName := moduleName
-    items := items
-    projectSources := projectSources
-    records := records
-    symbols := if ranking.isSome then slotSymbols formals 0 else symbols
-    localNames := formals.map Prod.fst ++ names
+    moduleName
+    items
+    projectSources
+    records
+    symbols := []
+    localNames := []
     nextSlot := 16
-    activeFunctions := [(moduleName, name)]
-    builtinLen := builtinLen
-    builtinSum := builtinSum
-    builtinStr := builtinStr
-    builtinFrozenSet := builtinFrozenSet
-    builtinRange := builtinRange
-    builtinExceptions := builtinExceptions
-    recursive := ranking.isSome
+    activeFunctions := []
+    builtinLen := ← request.getObjValAs? Bool "builtin_len"
+    builtinSum := ← request.getObjValAs? Bool "builtin_sum"
+    builtinStr := ← request.getObjValAs? Bool "builtin_str"
+    builtinPrint := ← request.getObjValAs? Bool "builtin_print"
+    allowedExternal := ← request.getObjValAs? (List String) "allowed_external"
+    registeredSymbols := ← request.getObjValAs? (List String) "registered_symbols"
+    apiOperations := ← request.getObjValAs? (List Json) "api_operations"
+    builtinFrozenSet := ← request.getObjValAs? Bool "builtin_frozen_set"
+    builtinRange := ← request.getObjValAs? Bool "builtin_range"
+    builtinExceptions := ← request.getObjValAs? Bool "builtin_exceptions"
   }
-  let body ← decodeBlock context kind 32 body (functionExit kind)
-  let program := match ranking with
-    | some (index, ascending) =>
-      Term.recursion 0 formals.length index ascending (tupleTerms (symbols.map fun (_, _, term) => term)) body
-    | none => body
+  let program ← if ← request.getObjValAs? Bool "module_initializer" then do
+    let contract := items.any fun item =>
+      (kindOf item).toOption == some "statement" &&
+        (item.getObjVal? "statement").toOption.any (fun stmt =>
+          (kindOf stmt).toOption == some "assign" &&
+          (stmt.getObjVal? "span").toOption == some span &&
+          (assignmentName stmt).toOption == some "_efct")
+    unless contract do throw "Expected the source module contract"
+    decodeInitializer context items [moduleName] 16
+  else do
+    let functions := items.filter fun item =>
+      (kindOf item).toOption == some "function" && (item.getObjVal? "span").toOption == some span
+    let [function] := functions | throw "Expected a unique source function"
+    let formals ← parameters records function
+    let name ← function.getObjValAs? String "name"
+    let build : StateM Nat Symbols := formals.mapM fun (parameter, kind) => do
+      return (parameter, (kind, ← symbolicValue 40 kind))
+    let (symbols, _) := build.run 0
+    let body ← function.getObjValAs? (List Json) "body"
+    let names ← localNames 32 body
+    let kind ← annotation records 8 (← function.getObjVal? "returns")
+    let ranking := recursionRank name formals kind body
+    let arguments := symbols.map fun (_, _, term) => term
+    let mutualProgram ← match recursionMember context name function with
+      | .ok entry => decodeMutual entry 16 arguments 32
+      | .error _ => pure none
+    match mutualProgram with
+    | some program => pure program
+    | none =>
+      let scope := { context with
+        symbols := if ranking.isSome then slotSymbols formals 0 else symbols
+        localNames := formals.map Prod.fst ++ names
+        activeFunctions := [(moduleName, name)]
+        recursive := ranking.isSome }
+      let body ← decodeBlock scope kind 32 body (functionExit kind)
+      match ranking with
+      | some (index, ascending) =>
+        pure (.recursion 0 formals.length index ascending 0 (tupleTerms arguments) body)
+      | none => pure body
   let ordinary ← request.getObjValAs? (List String) "allowed_raises"
   let groups ← request.getObjValAs? (List String) "allowed_group_leaves"
-  if ordinary.isEmpty && groups.isEmpty then return program
-  return .allowRaises (← ordinary.mapM (builtinException context))
-    (← groups.mapM (builtinException context)) program
+  let program ← if ordinary.isEmpty && groups.isEmpty then pure program else
+    pure (.allowRaises (← ordinary.mapM (builtinException context))
+      (← groups.mapM (builtinException context)) program)
+  if ← request.getObjValAs? Bool "allow_divergence" then return .allowDivergence program
+  return program
 
 private def programExpr (payload : String) : MetaM Expr :=
   match decodeProgram payload with

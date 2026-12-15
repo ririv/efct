@@ -52,7 +52,9 @@ impl FunctionAnalyzer<'_> {
             |edge| matches!(edge, CallEdge::Invoke { target, .. } if target == &self.function.name),
         );
         if self.signature.declared_effects.iter().next().is_none()
-            && (calls_self || analysis.possible_effects.iter().next().is_some())
+            && (self.lean.totality_verified()
+                || calls_self
+                || analysis.possible_effects.iter().next().is_some())
             && self.lean.ast_proves_totality()
         {
             // Lean proved this entire body evaluates normally and without a

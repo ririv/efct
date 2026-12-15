@@ -100,7 +100,7 @@ pub fn lower(envelope: ProtocolEnvelope) -> Result<Module, Vec<Diagnostic>> {
         module.functions.push(Function {
             id: FunctionId(module.functions.len()),
             source_sha256: module.source_sha256.clone(),
-            source_ast: None,
+            source_ast: context.source_ast.clone(),
             kind: FunctionKind::ModuleInitializer,
             name: MODULE_INITIALIZER_NAME.to_owned(),
             declaration,

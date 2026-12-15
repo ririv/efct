@@ -37,6 +37,73 @@ def calculate(x: int, y: int) -> int:
 """
 
 
+@pytest.mark.parametrize("safe", [True, False])
+def test_ast_checks_clock_results(safe: bool) -> None:
+    denominator = "first * first + 1" if safe else "time_ns() - first"
+    result = diagnostics(
+        f"""import efct
+from time import time_ns
+
+@efct.effects("clock")
+def calculate(numerator: int) -> int:
+    first = time_ns()
+    return numerator // ({denominator})
+"""
+    )
+    if LEAN_ENABLED and safe:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("capability", ["random", "clock"])
+def test_ast_checks_api_arguments_handlers_and_allowed_effect(capability: str) -> None:
+    result = diagnostics(
+        f"""import efct
+import random as rng
+
+@efct.effects("{capability}")
+def calculate(numerator: int, limit: int) -> int:
+    if limit == 0:
+        return 0
+    try:
+        chosen = rng.randint(0, 1 // limit)
+    except ValueError:
+        return 0
+    return numerator // (chosen * chosen + 1)
+"""
+    )
+    if capability == "clock":
+        assert any("undeclared effect random" in str(item["message"]) for item in result)
+    elif LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize(("call", "mode"), [("open", "w"), ("io.open", "w"), ("io.open", "r+")])
+def test_ast_checks_file_modes(call: str, mode: str) -> None:
+    result = diagnostics(
+        f"""import efct
+import io
+
+@efct.effects("file.write")
+def calculate(path: str, denominator: int) -> int:
+    try:
+        {call}(path, "{mode}")
+    except (OSError, ValueError):
+        return 0
+    return 1 // (denominator * denominator + 1)
+"""
+    )
+    if mode == "r+":
+        assert any("undeclared effect file.read" in str(item["message"]) for item in result)
+    elif LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
 @pytest.mark.parametrize(
     ("body", "diagnostic"),
     [
@@ -474,6 +541,53 @@ def diagnostics_with_external(
         ],
     }
     return json.loads(_core.check_project(json.dumps(project).encode("utf-8")))
+
+
+def test_ast_does_not_replace_registered_api_override_with_standard_model() -> None:
+    result = diagnostics_with_external(
+        """import efct
+from time import time_ns as timestamp
+
+@efct.effects("clock")
+def calculate() -> int:
+    return timestamp()
+""",
+        "time.time_ns",
+        [],
+        "int",
+    )
+    assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
+def test_ast_does_not_replace_project_module_with_standard_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "random.py").write_text(
+        """import efct
+
+_efct = efct.pure()
+
+@efct.effects("console", "raise:builtins.OSError", "raise:builtins.ValueError")
+def randint(low: int, high: int) -> int:
+    print(low, high)
+    return low
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.py").write_text(
+        """import efct
+from random import randint
+
+_efct = efct.pure()
+
+@efct.effects("random", "raise:builtins.ValueError")
+def calculate() -> int:
+    return randint(0, 1)
+""",
+        encoding="utf-8",
+    )
+    assert main(["check", str(tmp_path)]) == 1
+    assert "undeclared effect console" in capsys.readouterr().out
 
 
 def test_ast_extended_does_not_treat_external_len_as_builtin() -> None:
@@ -1069,6 +1183,175 @@ def caller(x: int, divisor: int) -> int:
             item["function"] == "calculate" and "ZeroDivisionError" in str(item["message"])
             for item in result
         )
+
+
+@pytest.mark.parametrize("divisor", [2, 0])
+def test_ast_proves_module_initialization_from_top_level_expressions(divisor: int) -> None:
+    result = diagnostics(
+        f"""import efct
+
+_efct = efct.pure()
+
+DENOMINATOR: int = {divisor}
+
+@efct.pure(efct.partial.Raise(ZeroDivisionError))
+def divide(value: int) -> int:
+    return 10 // value
+
+divide(DENOMINATOR)
+"""
+    )
+    if LEAN_ENABLED and divisor == 2:
+        assert result == []
+    else:
+        assert any(
+            "Module initialization" in str(item["message"])
+            and "ZeroDivisionError" in str(item["message"])
+            for item in result
+        )
+
+
+@pytest.mark.parametrize("divisor", [2, 0])
+def test_ast_checks_the_initializer_of_a_project_import(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], divisor: int
+) -> None:
+    (tmp_path / "dependency.py").write_text(
+        f"""import efct
+
+_efct = efct.pure(efct.partial.Raise(ZeroDivisionError))
+
+@efct.pure(efct.partial.Raise(ZeroDivisionError))
+def divide(value: int) -> int:
+    return 10 // value
+
+divide({divisor})
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "entry.py").write_text(
+        'import efct\nimport dependency\n\n_efct = efct.pure()\n',
+        encoding="utf-8",
+    )
+    expected = 0 if LEAN_ENABLED and divisor == 2 else 1
+    assert main(["check", str(tmp_path)]) == expected
+    if expected:
+        assert "Module initialization contains undeclared partial behavior" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("adjustment", [1, 0])
+def test_ast_checks_normal_and_exceptional_console_outcomes(adjustment: int) -> None:
+    result = diagnostics(
+        f"""from efct import effects
+
+@effects("console", "raise:builtins.OSError", "raise:builtins.ValueError")
+def calculate(value: int) -> int:
+    print(value)
+    divisor = value * value + {adjustment}
+    return 1 // divisor
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [1, 0])
+def test_ast_keeps_responses_to_repeated_console_calls_independent(adjustment: int) -> None:
+    result = diagnostics(
+        f"""from efct import effects
+
+@effects("console", "raise:builtins.OSError", "raise:builtins.ValueError")
+def emit(value: int) -> None:
+    print(value)
+
+@effects("console")
+def calculate(value: int) -> int:
+    try:
+        emit(value)
+    except (OSError, ValueError):
+        return 0
+    try:
+        emit(value)
+    except (OSError, ValueError):
+        divisor = value * value + {adjustment}
+        return 1 // divisor
+    return 0
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("offset", [0, -1])
+def test_ast_checks_divergence_and_the_effects_before_it(offset: int) -> None:
+    result = diagnostics(
+        f"""from efct import partial, pure
+
+@pure(partial.Diverge())
+def calculate(value: int) -> None:
+    divisor = value + ({offset})
+    if value <= 0:
+        return None
+    1 // divisor
+    while True:
+        pass
+"""
+    )
+    if LEAN_ENABLED and offset == 0:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("step", [1, 0, -1])
+def test_ast_checks_progress_across_mutual_recursion(step: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def even(value: int) -> int:
+    if value <= 0:
+        return 1
+    return odd(value)
+
+@pure()
+def odd(value: int) -> int:
+    if value <= 0:
+        return 0
+    return even(value - ({step}))
+"""
+    )
+    if LEAN_ENABLED and step == 1:
+        assert result == []
+    else:
+        assert any("diverge" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("offset", [0, -1])
+def test_ast_checks_exceptions_across_mutual_recursion(offset: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def left(value: int) -> int:
+    if value <= 0:
+        return 0
+    return 1 // (value + ({offset})) + right(value - 1)
+
+@pure()
+def right(value: int) -> int:
+    if value <= 0:
+        return 0
+    return left(value)
+"""
+    )
+    if LEAN_ENABLED and offset == 0:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
 @pytest.mark.parametrize("step", [3, -3])

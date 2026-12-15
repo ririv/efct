@@ -1,11 +1,15 @@
 //! Versioned wire format for the closed integer fragment checked by Lean.
 
+use std::sync::OnceLock;
+
 use efct_protocol::SourceSpan;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::api_model::{self, ApiEffect, ApiSignatureType, Operation, OperationEffects};
+
 pub(super) const VERSION: u8 = 1;
-pub(super) const AST_VERSION: u8 = 10;
+pub(super) const AST_VERSION: u8 = 12;
 const LEAN_REVISION: &str = "68218e876d2a38b1985b8590fff244a83c321783";
 
 #[derive(Serialize)]
@@ -118,17 +122,117 @@ pub(super) enum Relation {
 pub(super) struct AstObligation<'a> {
     pub version: u8,
     pub function_span: SourceSpan,
+    pub module_initializer: bool,
     pub module: &'a str,
     pub ast: Option<&'a str>,
     pub project_sources: Option<&'a std::collections::BTreeMap<&'a str, &'a str>>,
     pub builtin_len: bool,
     pub builtin_sum: bool,
     pub builtin_str: bool,
+    pub builtin_print: bool,
+    pub allowed_external: &'a [&'a str],
+    pub allow_divergence: bool,
     pub builtin_frozen_set: bool,
     pub builtin_range: bool,
     pub builtin_exceptions: bool,
     pub allowed_raises: &'a [&'a str],
     pub allowed_group_leaves: &'a [&'a str],
+    pub registered_symbols: &'a [&'a str],
+    pub api_operations: &'a [AstApiOperation],
+}
+
+#[derive(Serialize)]
+pub(super) struct AstApiOperation {
+    name: &'static str,
+    parameters: Vec<&'static str>,
+    returns: &'static str,
+    external: Vec<&'static str>,
+    raises: Vec<&'static str>,
+    diverges: bool,
+    mode: Option<AstApiMode>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct AstApiMode {
+    parameter: usize,
+    literals: &'static [&'static str],
+}
+
+fn ast_api_type(kind: ApiSignatureType) -> Option<&'static str> {
+    match kind {
+        ApiSignatureType::None => Some("none"),
+        ApiSignatureType::Bool => Some("bool"),
+        ApiSignatureType::Int => Some("int"),
+        ApiSignatureType::Str => Some("str"),
+        ApiSignatureType::Bytes => Some("bytes"),
+        ApiSignatureType::External(_) => Some("opaque"),
+        _ => None,
+    }
+}
+
+pub(super) fn ast_api_operations() -> &'static [AstApiOperation] {
+    static OPERATIONS: OnceLock<Vec<AstApiOperation>> = OnceLock::new();
+    OPERATIONS.get_or_init(|| {
+        api_model::operations()
+            .flat_map(|operation| match operation.effects {
+                OperationEffects::Fixed(effects) => ast_api_operation(operation, effects, None)
+                    .into_iter()
+                    .collect(),
+                OperationEffects::FileOpenMode { parameter }
+                    if parameter >= operation.parameters.len() =>
+                {
+                    ast_api_operation(operation, api_model::DEFAULT_FILE_OPEN, None)
+                        .into_iter()
+                        .collect()
+                }
+                OperationEffects::FileOpenMode { parameter } => api_model::FILE_OPEN_MODES
+                    .iter()
+                    .filter_map(|(literals, effects)| {
+                        ast_api_operation(
+                            operation,
+                            effects,
+                            Some(AstApiMode {
+                                parameter,
+                                literals,
+                            }),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            })
+            .collect()
+    })
+}
+
+fn ast_api_operation(
+    operation: &Operation,
+    effects: &[ApiEffect],
+    mode: Option<AstApiMode>,
+) -> Option<AstApiOperation> {
+    let mut model = AstApiOperation {
+        name: operation.name,
+        parameters: operation
+            .parameters
+            .iter()
+            .map(|kind| ast_api_type(*kind))
+            .collect::<Option<_>>()?,
+        returns: ast_api_type(operation.returns)?,
+        external: Vec::new(),
+        raises: Vec::new(),
+        diverges: false,
+        mode,
+    };
+    // Using an opaque value as an argument requires its nominal type.
+    if model.parameters.contains(&"opaque") {
+        return None;
+    }
+    for effect in effects {
+        match *effect {
+            ApiEffect::External(effect) => model.external.push(effect.as_str()),
+            ApiEffect::Raise(kind) => model.raises.push(kind.name()),
+            ApiEffect::Diverge => model.diverges = true,
+        }
+    }
+    Some(model)
 }
 
 pub(super) struct Request {

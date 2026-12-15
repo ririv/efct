@@ -5,7 +5,7 @@ mod protocol;
 pub(super) use protocol::Predicate;
 use protocol::{
     AST_VERSION, Arithmetic, Assumption, AstObligation, CheckedReply, Goal, Integer, Obligation,
-    Outcome, Relation, Request, VERSION,
+    Outcome, Relation, Request, VERSION, ast_api_operations,
 };
 
 use std::cell::{Cell, RefCell};
@@ -19,7 +19,7 @@ use efct_protocol::{
 use crate::EXPERIMENTAL_LEAN_BIN as LEAN_BIN;
 use efct_model::{Effect, EffectFormula, EffectTerm, PartialBehavior};
 
-use crate::hir::{Expression, Function, Statement};
+use crate::hir::{Expression, Function, FunctionDeclaration, FunctionKind, Statement};
 use crate::types::Type;
 
 use super::FunctionSignature;
@@ -37,8 +37,11 @@ const MAX_TERM_NODES: usize = 64;
 pub(super) struct ProofCache {
     outcomes: RefCell<BTreeMap<String, Option<CheckedReply>>>,
     elapsed: Cell<Duration>,
+    ast_compiler: compiler::AstCompiler,
     ast_outcomes: RefCell<BTreeMap<String, bool>>,
     ast_elapsed: Cell<Duration>,
+    // Shared by all effect-refinement passes for the same source snapshot.
+    verified_total: RefCell<BTreeSet<String>>,
 }
 
 impl ProofCache {
@@ -78,7 +81,9 @@ impl ProofCache {
             return false;
         }
         let started = Instant::now();
-        let proved = compiler::check_ast(bin, &request, MAX_MODULE_AST_TIME - elapsed)
+        let proved = self
+            .ast_compiler
+            .check(bin, &request, MAX_MODULE_AST_TIME - elapsed)
             .is_some_and(|reply| reply.outcome == Outcome::ProvedTrue);
         self.ast_elapsed
             .set(elapsed.saturating_add(started.elapsed()));
@@ -98,6 +103,7 @@ fn truth(reply: Option<&CheckedReply>) -> StaticBoolean {
 pub(super) struct ProofContext<'a> {
     cache: &'a ProofCache,
     function: &'a Function,
+    externals: &'a BTreeMap<String, crate::external::ExternalDefinition>,
     parameters: BTreeMap<&'a str, usize>,
     assumptions: Vec<Assumption>,
     ast: Option<&'a str>,
@@ -106,6 +112,7 @@ pub(super) struct ProofContext<'a> {
     builtin_len: bool,
     builtin_sum: bool,
     builtin_str: bool,
+    builtin_print: bool,
     builtin_frozen_set: bool,
     builtin_range: bool,
     builtin_exceptions: bool,
@@ -117,7 +124,7 @@ impl<'a> ProofContext<'a> {
         function: &'a Function,
         signature: &FunctionSignature,
         source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
-        externals: &BTreeMap<String, crate::external::ExternalDefinition>,
+        externals: &'a BTreeMap<String, crate::external::ExternalDefinition>,
     ) -> Self {
         let mut parameters = BTreeMap::new();
         if LEAN_BIN.is_some() {
@@ -137,7 +144,11 @@ impl<'a> ProofContext<'a> {
         // This prefilter only avoids expensive queries for unsupported bodies.
         // Lean checks the original AST, including types and both arms of each branch.
         let ast = function.source_ast.as_deref().filter(|_| {
-            function.declaration.is_pure()
+            (function.declaration.is_pure()
+                || matches!(
+                    signature.declaration,
+                    FunctionDeclaration::BoundedEffects(_)
+                ))
                 && signature.parameters.iter().all(ast_value_type)
                 && ast_value_type(&signature.returns)
                 && function.body.iter().all(|statement| {
@@ -157,12 +168,14 @@ impl<'a> ProofContext<'a> {
                             | Statement::Raise { .. }
                             | Statement::Expression { .. }
                             | Statement::Pass(_)
+                            | Statement::ModuleImport { .. }
                     )
                 })
         });
         Self {
             cache,
             function,
+            externals,
             parameters,
             assumptions: Vec::new(),
             ast,
@@ -171,6 +184,7 @@ impl<'a> ProofContext<'a> {
             builtin_len: !externals.contains_key("len"),
             builtin_sum: !externals.contains_key("sum"),
             builtin_str: !externals.contains_key("str"),
+            builtin_print: !externals.contains_key("print"),
             builtin_frozen_set: !externals.contains_key("frozenset"),
             builtin_range: !externals.contains_key("range"),
             builtin_exceptions: !externals
@@ -292,19 +306,40 @@ impl<'a> ProofContext<'a> {
         self.assumptions.truncate(previous_len);
     }
 
+    pub(super) fn totality_verified(&self) -> bool {
+        self.cache
+            .verified_total
+            .borrow()
+            .contains(&self.function.name)
+    }
+
     pub(super) fn ast_proves_totality(&self) -> bool {
+        if self.totality_verified() {
+            return true;
+        }
         if let Some(total) = self.ast_totality.get() {
             return total;
         }
-        let total = self.ast_proves_effects(&[], &[]);
+        let total = self.ast_proves_effects(&[], &[], &[], false);
+        if total {
+            self.cache
+                .verified_total
+                .borrow_mut()
+                .insert(self.function.name.clone());
+        }
         self.ast_totality.set(Some(total));
         total
     }
 
-    pub(super) fn ast_proves_raises(&self, declared: &EffectFormula) -> bool {
+    pub(super) fn ast_proves_contract(&self, declared: &EffectFormula) -> bool {
         let mut ordinary = Vec::new();
         let mut group_leaves = Vec::new();
+        let mut external = Vec::new();
         for term in declared.iter() {
+            if let EffectTerm::Concrete(Effect::External(effect)) = term {
+                external.push(effect.as_str());
+                continue;
+            }
             let (allowed, exception) = match term {
                 EffectTerm::Concrete(Effect::Partial(PartialBehavior::Raise(exception))) => {
                     (&mut ordinary, exception)
@@ -318,11 +353,21 @@ impl<'a> ProofContext<'a> {
                 allowed.push(name);
             }
         }
-        (!ordinary.is_empty() || !group_leaves.is_empty())
-            && self.ast_proves_effects(&ordinary, &group_leaves)
+        let allow_divergence = declared.contains_divergence();
+        (allow_divergence
+            || !external.is_empty()
+            || !ordinary.is_empty()
+            || !group_leaves.is_empty())
+            && self.ast_proves_effects(&ordinary, &group_leaves, &external, allow_divergence)
     }
 
-    fn ast_proves_effects(&self, allowed_raises: &[&str], allowed_group_leaves: &[&str]) -> bool {
+    fn ast_proves_effects(
+        &self,
+        allowed_raises: &[&str],
+        allowed_group_leaves: &[&str],
+        allowed_external: &[&str],
+        allow_divergence: bool,
+    ) -> bool {
         let Some(ast) = self.ast else {
             return false;
         };
@@ -334,6 +379,7 @@ impl<'a> ProofContext<'a> {
         self.cache.check_ast(&AstObligation {
             version: AST_VERSION,
             function_span: self.function.span,
+            module_initializer: self.function.kind == FunctionKind::ModuleInitializer,
             module,
             ast: (!self
                 .source_modules
@@ -343,26 +389,31 @@ impl<'a> ProofContext<'a> {
             builtin_len: self.builtin_len,
             builtin_sum: self.builtin_sum,
             builtin_str: self.builtin_str,
+            builtin_print: self.builtin_print,
+            allowed_external,
+            allow_divergence,
             builtin_frozen_set: self.builtin_frozen_set,
             builtin_range: self.builtin_range,
             builtin_exceptions: self.builtin_exceptions,
             allowed_raises,
             allowed_group_leaves,
+            registered_symbols: &self
+                .externals
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            api_operations: ast_api_operations(),
         })
     }
 
     pub(super) fn nonzero(&self, expression: &Expression) -> bool {
-        // Preserve conservative expression effects for control-flow analysis.
-        // A whole-function proof discharges escaped effects at the boundary.
-        !self.ast_proves_totality()
-            && self.prove_integer(expression, |term| {
-                Goal::Compare(term, Relation::NotEqual, Integer::Literal("0".to_owned()))
-            })
+        self.prove_integer(expression, |term| {
+            Goal::Compare(term, Relation::NotEqual, Integer::Literal("0".to_owned()))
+        })
     }
 
     pub(super) fn tuple_index_in_bounds(&self, expression: &Expression, len: usize) -> bool {
-        !self.ast_proves_totality()
-            && self.prove_integer(expression, |index| Goal::TupleBounds(index, len))
+        self.prove_integer(expression, |index| Goal::TupleBounds(index, len))
     }
 
     fn prove_integer(&self, expression: &Expression, goal: impl FnOnce(Integer) -> Goal) -> bool {

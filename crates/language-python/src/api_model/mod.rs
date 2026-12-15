@@ -178,11 +178,29 @@ const FILE_READ_WRITE: &[ApiEffect] = &[
     ApiEffect::Raise(BuiltinExceptionKind::InvalidValue),
 ];
 
+type ModeRule = (&'static [&'static str], &'static [ApiEffect]);
+
+pub(crate) const DEFAULT_FILE_OPEN: &[ApiEffect] = FILE_READ;
+pub(crate) const FILE_OPEN_MODES: &[ModeRule] = &[
+    (&["r", "rb", "rt"], FILE_READ),
+    (
+        &["w", "wb", "wt", "a", "ab", "at", "x", "xb", "xt"],
+        FILE_WRITE,
+    ),
+    (
+        &[
+            "r+", "r+b", "rb+", "r+t", "rt+", "w+", "w+b", "wb+", "w+t", "wt+", "a+", "a+b", "ab+",
+            "a+t", "at+", "x+", "x+b", "xb+", "x+t", "xt+",
+        ],
+        FILE_READ_WRITE,
+    ),
+];
+
 pub(crate) fn file_open_effects(
     mode: Option<&crate::hir::Expression>,
 ) -> Result<Vec<Effect>, FileModeError> {
     let Some(mode) = mode else {
-        return Ok(materialize_effects(FILE_READ));
+        return Ok(materialize_effects(DEFAULT_FILE_OPEN));
     };
     let crate::hir::Expression::Constant {
         value: ConstantValue::Str(mode),
@@ -191,17 +209,11 @@ pub(crate) fn file_open_effects(
     else {
         return Err(FileModeError::Dynamic);
     };
-    match mode.as_str() {
-        "r" | "rb" | "rt" => Ok(materialize_effects(FILE_READ)),
-        "w" | "wb" | "wt" | "a" | "ab" | "at" | "x" | "xb" | "xt" => {
-            Ok(materialize_effects(FILE_WRITE))
-        }
-        "r+" | "r+b" | "rb+" | "r+t" | "rt+" | "w+" | "w+b" | "wb+" | "w+t" | "wt+" | "a+"
-        | "a+b" | "ab+" | "a+t" | "at+" | "x+" | "x+b" | "xb+" | "x+t" | "xt+" => {
-            Ok(materialize_effects(FILE_READ_WRITE))
-        }
-        _ => Err(FileModeError::Unsupported),
-    }
+    FILE_OPEN_MODES
+        .iter()
+        .find(|(modes, _)| modes.contains(&mode.as_str()))
+        .map(|(_, effects)| materialize_effects(effects))
+        .ok_or(FileModeError::Unsupported)
 }
 
 pub(crate) fn console_effects() -> Vec<Effect> {
