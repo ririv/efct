@@ -437,8 +437,13 @@ private def decodeProgram (payload : String) : Except String Term := do
   let build : StateM Nat Symbols := formals.mapM fun (parameter, kind) => do
     return (parameter, (kind, ← symbolicValue kind))
   let (symbols, _) := build.run 0
-  let context : Context := { items, symbols, activeFunctions := [name],
-    builtinLen := ← request.getObjValAs? Bool "builtin_len" }
+  let builtinLen ← request.getObjValAs? Bool "builtin_len"
+  let context : Context := {
+    items := items
+    symbols := symbols
+    activeFunctions := [name]
+    builtinLen := builtinLen
+  }
   let kind ← annotation 8 (← function.getObjVal? "returns")
   let some body ← decodeBlock context kind 32 (← function.getObjValAs? (List Json) "body") none
     | throw "Function can fall through without returning"
