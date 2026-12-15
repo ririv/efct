@@ -417,10 +417,7 @@ impl FunctionAnalyzer<'_> {
                             }
                             None => match homogeneous_tuple_element(&value.value_type) {
                                 Some(element)
-                                    if self.lean.ast_proves_totality()
-                                        || self
-                                            .lean
-                                            .tuple_index_in_bounds(slice, elements.len()) =>
+                                    if self.lean.tuple_index_in_bounds(slice, elements.len()) =>
                                 {
                                     SubscriptOutcome::Total(element)
                                 }
@@ -597,7 +594,6 @@ impl FunctionAnalyzer<'_> {
         let partiality = match operator {
             BinaryOperator::FloorDivide | BinaryOperator::Modulo
                 if static_integer(right) != Some(StaticInteger::NonZero)
-                    && !self.lean.ast_proves_totality()
                     && !self.lean.nonzero(right) =>
             {
                 let operation = match operator {

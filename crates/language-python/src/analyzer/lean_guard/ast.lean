@@ -23,6 +23,24 @@ inductive Relation where
   | equal | notEqual | less | lessEqual | greater | greaterEqual
   deriving ToExpr
 
+inductive ExceptionKind where
+  | zeroDivision | index
+  deriving ToExpr
+
+def ExceptionKind.matches : ExceptionKind → ExceptionKind → Bool
+  | .zeroDivision, .zeroDivision | .index, .index => true
+  | _, _ => false
+
+inductive Failure where
+  | raised (exception : ExceptionKind)
+  | console | assertion | loopLimit | fallthrough | invalidValue
+
+def Failure.matches : Failure → ExceptionKind → Bool
+  | .raised actual, expected => actual.matches expected
+  | _, _ => false
+
+abbrev Eval := Except Failure
+
 -- A closed view of the original Python AST. Parameter slots denote exact Int values.
 inductive Term where
   | integer (value : Int)
@@ -41,6 +59,7 @@ inductive Term where
   | slot (index : Nat)
   | bind (index : Nat) (argument body : Term)
   | sequence (first next : Term)
+  | handle (exception : ExceptionKind) (body handler : Term)
   | console
   | assertionFailure
   | loopLimit
@@ -53,54 +72,85 @@ inductive Value where
   | unit
   | tuple (values : List Value)
 
-def Value.asInt : Value → Option Int
-  | .int value => some value
-  | _ => none
+def Value.asInt : Value → Eval Int
+  | .int value => .ok value
+  | _ => .error .invalidValue
 
-def Value.asBool : Value → Option Bool
-  | .bool value => some value
-  | _ => none
+def Value.asBool : Value → Eval Bool
+  | .bool value => .ok value
+  | _ => .error .invalidValue
 
-def Value.asTuple : Value → Option (List Value)
-  | .tuple values => some values
-  | _ => none
+def Value.asTuple : Value → Eval (List Value)
+  | .tuple values => .ok values
+  | _ => .error .invalidValue
 
 -- Normalize negative Python indices before looking up a tuple element.
-def Value.atOffset : List Value → Int → Option Value
-  | [], _ => none
-  | first :: rest, offset => if offset = 0 then some first else atOffset rest (offset - 1)
+def Value.atOffset : List Value → Int → Eval Value
+  | [], _ => .error (.raised .index)
+  | first :: rest, offset => if offset = 0 then .ok first else atOffset rest (offset - 1)
 
-def Value.subscript (values : List Value) (index : Int) : Option Value :=
+def Value.subscript (values : List Value) (index : Int) : Eval Value :=
   atOffset values (if index < 0 then index + Int.ofNat values.length else index)
 
-def Value.atPosition : List Value → Nat → Option Value
-  | [], _ => none
-  | first :: _, 0 => some first
+def Value.atPosition : List Value → Nat → Eval Value
+  | [], _ => .error .invalidValue
+  | first :: _, 0 => .ok first
   | _ :: rest, index + 1 => atPosition rest index
 
-def extend (locals : Nat → Option Value) (index : Nat) (value : Value) : Nat → Option Value :=
-  fun slot => if slot = index then some value else locals slot
+def extend (locals : Nat → Eval Value) (index : Nat) (value : Value) : Nat → Eval Value :=
+  fun slot => if slot = index then .ok value else locals slot
 
 attribute [simp] Value.asInt Value.asBool Value.asTuple
 
-theorem bindIf (condition : Prop) [Decidable condition] (yes no : Option α)
-    (next : α → Option β) :
+def Eval.completed : Eval α → Bool
+  | .ok _ => true
+  | .error _ => false
+
+def Eval.handle (exception : ExceptionKind) (handler : Eval α) : Eval α → Eval α
+  | .error failure => if failure.matches exception then handler else .error failure
+  | .ok value => .ok value
+
+theorem bindOk (value : α) (next : α → Eval β) : (Except.ok value).bind next = next value := rfl
+
+theorem bindError (failure : Failure) (next : α → Eval β) :
+    (Except.error failure).bind next = .error failure := rfl
+
+theorem handleOk (exception : ExceptionKind) (handler : Eval α) (value : α) :
+    Eval.handle exception handler (.ok value) = .ok value := rfl
+
+theorem handleError (exception : ExceptionKind) (handler : Eval α) (failure : Failure) :
+    Eval.handle exception handler (.error failure) =
+      (if failure.matches exception then handler else .error failure) := rfl
+
+theorem completedOk (value : α) : Eval.completed (.ok value) = true := rfl
+
+theorem completedError (failure : Failure) (α : Type) :
+    Eval.completed (.error failure : Eval α) = false := rfl
+
+theorem bindIf (condition : Prop) [Decidable condition] (yes no : Eval α)
+    (next : α → Eval β) :
     (if condition then yes else no).bind next =
       (if condition then yes.bind next else no.bind next) := by
   by_cases holds : condition <;> simp [holds]
 
-theorem isSomeIf (condition : Prop) [Decidable condition] (yes no : Option α) :
-    (if condition then yes else no).isSome =
-      (if condition then yes.isSome else no.isSome) := by
+theorem completedIf (condition : Prop) [Decidable condition] (yes no : Eval α) :
+    Eval.completed (if condition then yes else no) =
+      (if condition then Eval.completed yes else Eval.completed no) := by
   by_cases holds : condition <;> simp [holds]
 
-def Arithmetic.eval (op : Arithmetic) (left right : Int) : Option Value :=
+theorem handleIf (condition : Prop) [Decidable condition] (yes no handler : Eval α)
+    (exception : ExceptionKind) :
+    Eval.handle exception handler (if condition then yes else no) =
+      (if condition then Eval.handle exception handler yes else Eval.handle exception handler no) := by
+  by_cases holds : condition <;> simp [holds]
+
+def Arithmetic.eval (op : Arithmetic) (left right : Int) : Eval Value :=
   match op with
-  | .add => some (.int (left + right))
-  | .subtract => some (.int (left - right))
-  | .multiply => some (.int (left * right))
-  | .floorDivide => if right = 0 then none else some (.int (Int.fdiv left right))
-  | .modulo => if right = 0 then none else some (.int (Int.fmod left right))
+  | .add => .ok (.int (left + right))
+  | .subtract => .ok (.int (left - right))
+  | .multiply => .ok (.int (left * right))
+  | .floorDivide => if right = 0 then .error (.raised .zeroDivision) else .ok (.int (Int.fdiv left right))
+  | .modulo => if right = 0 then .error (.raised .zeroDivision) else .ok (.int (Int.fmod left right))
 
 def Relation.eval (relation : Relation) (left right : Int) : Bool :=
   match relation with
@@ -113,13 +163,13 @@ def Relation.eval (relation : Relation) (left right : Int) : Bool :=
 
 -- A successful evaluation returns normally without a modeled external effect.
 -- Reaching a console operation deliberately stops the pure-normal evaluation.
-def Term.eval (input : Nat → Int) (locals : Nat → Option Value) : Term → Option Value
-  | .integer value => some (.int value)
-  | .boolean value => some (.bool value)
-  | .unit => some .unit
-  | .parameter index => some (.int (input index))
+def Term.eval (input : Nat → Int) (locals : Nat → Eval Value) : Term → Eval Value
+  | .integer value => .ok (.int value)
+  | .boolean value => .ok (.bool value)
+  | .unit => .ok .unit
+  | .parameter index => .ok (.int (input index))
   | .negate operand => ((operand.eval input locals).bind Value.asInt).bind fun value =>
-      some (.int (-value))
+      .ok (.int (-value))
   | .arithmetic operator left right =>
       ((left.eval input locals).bind Value.asInt).bind fun lhs =>
         ((right.eval input locals).bind Value.asInt).bind fun rhs =>
@@ -127,15 +177,15 @@ def Term.eval (input : Nat → Int) (locals : Nat → Option Value) : Term → O
   | .compare relation left right =>
       ((left.eval input locals).bind Value.asInt).bind fun lhs =>
         ((right.eval input locals).bind Value.asInt).bind fun rhs =>
-          some (.bool (relation.eval lhs rhs))
+          .ok (.bool (relation.eval lhs rhs))
   | .branch condition yes no =>
       ((condition.eval input locals).bind Value.asBool).bind fun truth =>
         if truth then yes.eval input locals else no.eval input locals
-  | .emptyTuple => some (.tuple [])
+  | .emptyTuple => .ok (.tuple [])
   | .tupleCons head tail =>
       (head.eval input locals).bind fun value =>
         ((tail.eval input locals).bind Value.asTuple).bind fun rest =>
-          some (.tuple (value :: rest))
+          .ok (.tuple (value :: rest))
   | .subscript tuple index =>
       ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
         ((index.eval input locals).bind Value.asInt).bind fun offset =>
@@ -145,19 +195,20 @@ def Term.eval (input : Nat → Int) (locals : Nat → Option Value) : Term → O
         Value.atPosition values position
   | .length tuple =>
       ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
-        some (.int (Int.ofNat values.length))
+        .ok (.int (Int.ofNat values.length))
   | .slot index => locals index
   | .bind index argument body =>
       (argument.eval input locals).bind fun value =>
         body.eval input (extend locals index value)
   | .sequence first next => (first.eval input locals).bind fun _ => next.eval input locals
-  | .console => none
-  | .assertionFailure => none
-  | .loopLimit => none
-  | .fallthrough => none
+  | .handle exception body handler => Eval.handle exception (handler.eval input locals) (body.eval input locals)
+  | .console => .error .console
+  | .assertionFailure => .error .assertion
+  | .loopLimit => .error .loopLimit
+  | .fallthrough => .error .fallthrough
 
 def Total (program : Term) : Prop :=
-  ∀ input : Nat → Int, (program.eval input (fun _ => none)).isSome = true
+  ∀ input : Nat → Int, (program.eval input (fun _ => .error .invalidValue)).completed = true
 
 private def decodeArithmetic : String → Except String Arithmetic
   | "add" => pure .add
@@ -393,6 +444,19 @@ private def assignmentName (statement : Json) : Except String String := do
   else statement.getObjVal? "target"
   storedName target
 
+private def handlerException (context : Context) (handler : Json) : Except String ExceptionKind := do
+  unless (← kindOf handler) == "typed" do
+    throw "Expected an exception handler without a binding"
+  let name ← loadedName (← handler.getObjVal? "exception")
+  if context.localNames.contains name then
+    throw "Exception type is shadowed by a local binding"
+  unless (← globalBinding context.items context.projectSources name).isNone do
+    throw "Exception type is shadowed by a global binding"
+  match name with
+  | "ZeroDivisionError" => pure .zeroDivision
+  | "IndexError" => pure .index
+  | _ => throw "Unsupported exception selector"
+
 -- Python decides which names are local for the entire function, even when
 -- the statement binding the name is unreachable.
 private def localNames (fuel : Nat) (statements : List Json) : Except String (List String) := do
@@ -406,6 +470,16 @@ private def localNames (fuel : Nat) (statements : List Json) : Except String (Li
       else pure []
       return loopTargets ++ (← localNames fuel (← statement.getObjValAs? (List Json) "body")) ++
         (← localNames fuel (← statement.getObjValAs? (List Json) "otherwise"))
+    | "try" =>
+      let [body] ← statement.getObjValAs? (List Json) "body" | throw "Expected one try statement"
+      unless (← kindOf body) == "return" do
+        throw "Expected return inside try"
+      let [handler] ← statement.getObjValAs? (List Json) "handlers" | throw "Expected one handler"
+      unless (← kindOf handler) == "typed"
+          && (← statement.getObjValAs? (List Json) "otherwise").isEmpty
+          && (← statement.getObjValAs? (List Json) "finalizer").isEmpty do
+        throw "Unsupported exception handling scope"
+      localNames fuel (← handler.getObjValAs? (List Json) "body")
     | "return" | "expression" | "assert" | "pass" | "break" | "continue" => return []
     | _ => throw "Unsupported binding scope"
   return names.flatten
@@ -604,6 +678,13 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
   | "continue" =>
     let some resume := flow.onContinue | throw "Expected an enclosing loop"
     resume context fuel
+  | "try" =>
+    let [returned] ← statement.getObjValAs? (List Json) "body" | throw "Expected one try statement"
+    let [handler] ← statement.getObjValAs? (List Json) "handlers" | throw "Expected one handler"
+    let exception ← handlerException context handler
+    let body ← decodeBlock context kind fuel [returned] flow
+    let recovery ← decodeBlock context kind fuel ((← handler.getObjValAs? (List Json) "body") ++ rest) flow
+    return .handle exception body recovery
   | "expression" =>
     let value ← statement.getObjVal? "value"
     let isPrint := (kindOf value).toOption == some "call"
@@ -646,7 +727,7 @@ end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 3 do
+  unless (← request.getObjValAs? Nat "version") == 4 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"

@@ -144,6 +144,7 @@ impl<'a> ProofContext<'a> {
                             | Statement::Assert { .. }
                             | Statement::For { .. }
                             | Statement::While { .. }
+                            | Statement::Try { .. }
                             | Statement::Expression { .. }
                             | Statement::Pass(_)
                     )
@@ -302,13 +303,17 @@ impl<'a> ProofContext<'a> {
     }
 
     pub(super) fn nonzero(&self, expression: &Expression) -> bool {
-        self.prove_integer(expression, |term| {
-            Goal::Compare(term, Relation::NotEqual, Integer::Literal("0".to_owned()))
-        })
+        // Preserve conservative expression effects for control-flow analysis.
+        // A whole-function proof discharges escaped effects at the boundary.
+        !self.ast_proves_totality()
+            && self.prove_integer(expression, |term| {
+                Goal::Compare(term, Relation::NotEqual, Integer::Literal("0".to_owned()))
+            })
     }
 
     pub(super) fn tuple_index_in_bounds(&self, expression: &Expression, len: usize) -> bool {
-        self.prove_integer(expression, |index| Goal::TupleBounds(index, len))
+        !self.ast_proves_totality()
+            && self.prove_integer(expression, |index| Goal::TupleBounds(index, len))
     }
 
     fn prove_integer(&self, expression: &Expression, goal: impl FnOnce(Integer) -> Goal) -> bool {
