@@ -520,7 +520,13 @@ else:
 
 
 def diagnostics_with_external(
-    source: str, name: str, parameters: list[str], returns: str
+    source: str,
+    name: str,
+    parameters: list[str],
+    returns: str,
+    *,
+    effects: list[str] | None = None,
+    policy: str = "default",
 ) -> list[dict[str, object]]:
     envelope = json.loads(encode_source(source.encode("utf-8"), "fixture.py"))
     language = {key: value for key, value in envelope["language"].items() if key != "root"}
@@ -529,18 +535,94 @@ def diagnostics_with_external(
         "language": language,
         "root": "fixture.py",
         "modules": [{"name": "__single__", "envelope": envelope}],
-        "policy": "default",
+        "policy": policy,
         "external_symbols": [
             {
                 "path": name,
                 "parameters": parameters,
                 "returns": returns,
-                "effects": ["console"],
+                "effects": ["console"] if effects is None else effects,
                 "trust": {"kind": "audited", "evidence": "fixture-binding"},
             }
         ],
     }
     return json.loads(_core.check_project(json.dumps(project).encode("utf-8")))
+
+
+@pytest.mark.parametrize(
+    ("import_line", "call"),
+    [("from vendor import read as load", "load()"), ("import vendor as lib", "lib.read()")],
+)
+def test_ast_checks_registered_values_and_effects(import_line: str, call: str) -> None:
+    result = diagnostics_with_external(
+        f"""import efct
+{import_line}
+
+@efct.effects("file.read")
+def calculate(numerator: int) -> int:
+    try:
+        data = {call}
+    except ValueError:
+        return 0
+    value = data[0]
+    return numerator // (value * value + 1)
+""",
+        "vendor.read",
+        [],
+        "tuple[int, str]",
+        effects=["file.read", "raise:builtins.ValueError"],
+    )
+    if LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_ast_registers_subclass_handlers_for_external_exception_families(safe: bool) -> None:
+    handler = "0" if safe else "1 // numerator"
+    result = diagnostics_with_external(
+        f"""import efct
+from vendor import read
+
+@efct.effects("file.read")
+def calculate(numerator: int) -> int:
+    try:
+        value = read()
+    except ZeroDivisionError:
+        return {handler}
+    except ArithmeticError:
+        return 0
+    return numerator // (value * value + 1)
+""",
+        "vendor.read",
+        [],
+        "int",
+        effects=["file.read", "raise:builtins.ArithmeticError"],
+    )
+    if LEAN_ENABLED and safe:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_keeps_external_trust_policy() -> None:
+    result = diagnostics_with_external(
+        """from efct import pure
+from vendor import read
+
+@pure()
+def calculate() -> int:
+    value = read()
+    return 1 // (value * value + 1)
+""",
+        "vendor.read",
+        [],
+        "int",
+        effects=[],
+        policy="verified_only",
+    )
+    assert any(item["code"] == "P1302" for item in result)
 
 
 def test_ast_does_not_replace_registered_api_override_with_standard_model() -> None:
@@ -923,6 +1005,31 @@ def calculate(x: int, count: int) -> int:
 """
     )
     assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("loop", ["for item in range(count):", "while count > 0:"])
+def test_ast_checks_list_aliases_across_variable_length_iterations(offset: int, loop: str) -> None:
+    remaining = "        count -= 1\n" if loop.startswith("while") else ""
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(x: int, count: int) -> int:
+    values = [1]
+    alias = values
+    total = 0
+    {loop}
+        before = len(values)
+        alias.append(x)
+        total += x // (len(values) - before - {offset})
+{remaining}    return total
+"""
+    )
+    if LEAN_ENABLED and offset == 0:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])

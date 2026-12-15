@@ -306,12 +306,20 @@ pub(crate) fn analyze_with_externals(
     external_definitions: Vec<ExternalDefinition>,
     policy: TrustPolicy,
     source_modules: Option<&BTreeMap<&str, &str>>,
+    project_modules: &[&str],
 ) -> Vec<Diagnostic> {
-    analyze_module(module, external_definitions, policy, source_modules).into_diagnostics()
+    analyze_module(
+        module,
+        external_definitions,
+        policy,
+        source_modules,
+        project_modules,
+    )
+    .into_diagnostics()
 }
 
 pub(crate) fn analyze_runtime(module: &Module) -> AnalysisResult {
-    analyze_module(module, Vec::new(), TrustPolicy::Default, None)
+    analyze_module(module, Vec::new(), TrustPolicy::Default, None, &[])
 }
 
 fn analyze_module(
@@ -319,6 +327,7 @@ fn analyze_module(
     external_definitions: Vec<ExternalDefinition>,
     policy: TrustPolicy,
     source_modules: Option<&BTreeMap<&str, &str>>,
+    project_modules: &[&str],
 ) -> AnalysisResult {
     let mut diagnostics = Vec::new();
     validate_imports(module, &mut diagnostics);
@@ -342,7 +351,7 @@ fn analyze_module(
         externals: &externals,
         api_imports: &api_imports,
         source_modules,
-        lean_proofs: lean_guard::ProofCache::default(),
+        lean_proofs: lean_guard::ProofCache::new(&externals, policy, project_modules),
         policy,
     };
     let mut provisional_diagnostics = Vec::new();
@@ -454,7 +463,7 @@ struct AnalysisEnvironment<'a> {
     api_imports: &'a BTreeMap<String, crate::api_model::ImportBinding>,
     source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
     policy: TrustPolicy,
-    lean_proofs: lean_guard::ProofCache,
+    lean_proofs: lean_guard::ProofCache<'a>,
 }
 
 impl AnalysisEnvironment<'_> {

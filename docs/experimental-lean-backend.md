@@ -84,8 +84,10 @@ for variadic tuples of supported scalar values, including empty tuples.
 It tracks local assignments through branches and checks assertions. It
 supports `for` over fixed tuples and checks `break`, `continue`, and the
 loop `else` path. For `range` and variadic tuples, Lean proves safe execution
-over arbitrary finite lengths, including zero. Those loops can update integer
-locals that were already bound at entry. For integer `while` loops with a
+over arbitrary finite lengths, including zero. Variable-length `for` loops
+and ranked `while` loops carry integer locals and appends to existing integer
+lists. Aliases of one list share one carried value. List aliases used this way
+must keep their bindings throughout the loop body. For integer `while` loops with a
 supported comparison against a constant, Lean can check that each iteration
 decreases a natural-number measure. The bounded proof also handles loops that
 exit in at most three iterations for every input. A literal `while True` with
@@ -114,6 +116,12 @@ or both. The proof checks the arguments before checking the operation's
 effect and considers all outcomes the registry permits for each invocation.
 Results, exceptions, and their messages may vary from call to call. File
 handles and other opaque API results can be stored or discarded.
+Lean also checks calls against configured external signatures and effect
+declarations that the trust policy permits. Supported external returns
+include tuples, optional values, results, and collections with scalar
+elements. An external declaration can permit a built-in exception family.
+Lean considers handlers for more specific subclasses because the actual
+exception may be a subclass of that family.
 The evaluator can
 invoke certified integer callbacks and specialize a higher-order call to a
 known project function. For exact strings, it models `strip` and `lower`
@@ -148,7 +156,7 @@ the correspondence between the Lean evaluator and CPython, and runtime
 exact-type and dependency contracts are part of the trust boundary. Existing
 HIR obligations and ordinary analysis handle constructs outside the AST
 fragment, including more general recursive and higher-order calls, list
-mutations in variable-length loops, and configured third-party boundaries.
+rebinding in variable-length loops, and registered external exception groups.
 Projects that define modules with the same names as modeled system modules
 use ordinary analysis to keep the module identities unambiguous.
 A project AST snapshot over

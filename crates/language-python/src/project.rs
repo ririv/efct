@@ -188,8 +188,14 @@ fn analyze(
     let source_modules = source_modules.as_ref().filter(|sources| {
         sources.values().map(|ast| ast.len()).sum::<usize>() <= crate::MAX_LEAN_AST_BYTES
     });
-    let mut analyzed =
-        analyzer::analyze_with_externals(&flattened, external_definitions, policy, source_modules);
+    let project_modules: Vec<_> = modules.keys().map(String::as_str).collect();
+    let mut analyzed = analyzer::analyze_with_externals(
+        &flattened,
+        external_definitions,
+        policy,
+        source_modules,
+        &project_modules,
+    );
     for diagnostic in &mut analyzed {
         if let Some(function) = &diagnostic.function
             && let Some(filename) = filenames.get(function)

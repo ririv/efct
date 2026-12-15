@@ -4,8 +4,9 @@ mod protocol;
 
 pub(super) use protocol::Predicate;
 use protocol::{
-    AST_VERSION, Arithmetic, Assumption, AstObligation, CheckedReply, Goal, Integer, Obligation,
-    Outcome, Relation, Request, VERSION, ast_api_operations,
+    AST_VERSION, Arithmetic, Assumption, AstApiOperation, AstObligation, CheckedReply, Goal,
+    Integer, Obligation, Outcome, Relation, Request, VERSION, ast_api_operations,
+    ast_registered_operation,
 };
 
 use std::cell::{Cell, RefCell};
@@ -13,12 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use efct_protocol::{
-    BinaryOperator, BooleanOperator, ComparisonOperator, ConstantValue, UnaryOperator,
+    BinaryOperator, BooleanOperator, ComparisonOperator, ConstantValue, TrustPolicy, UnaryOperator,
 };
 
 use crate::EXPERIMENTAL_LEAN_BIN as LEAN_BIN;
 use efct_model::{Effect, EffectFormula, EffectTerm, PartialBehavior};
 
+use crate::external::{ExternalDefinition, policy_rejects};
 use crate::hir::{Expression, Function, FunctionDeclaration, FunctionKind, Statement};
 use crate::types::Type;
 
@@ -34,17 +36,43 @@ const MAX_TERM_DEPTH: usize = 12;
 const MAX_TERM_NODES: usize = 64;
 
 #[derive(Default)]
-pub(super) struct ProofCache {
+pub(super) struct ProofCache<'a> {
     outcomes: RefCell<BTreeMap<String, Option<CheckedReply>>>,
     elapsed: Cell<Duration>,
     ast_compiler: compiler::AstCompiler,
     ast_outcomes: RefCell<BTreeMap<String, bool>>,
     ast_elapsed: Cell<Duration>,
+    registered_operations: Vec<AstApiOperation<'a>>,
     // Shared by all effect-refinement passes for the same source snapshot.
     verified_total: RefCell<BTreeSet<String>>,
 }
 
-impl ProofCache {
+impl<'a> ProofCache<'a> {
+    pub(super) fn new(
+        externals: &'a BTreeMap<String, ExternalDefinition>,
+        policy: TrustPolicy,
+        project_modules: &[&str],
+    ) -> Self {
+        let mut cache = Self::default();
+        if LEAN_BIN.is_some() {
+            cache.registered_operations = externals
+                .values()
+                .filter(|definition| !policy_rejects(policy, &definition.trust))
+                .filter(|definition| {
+                    // The project may contain a source module absent from the AST snapshot.
+                    !project_modules.iter().any(|module| {
+                        definition
+                            .path
+                            .strip_prefix(module)
+                            .is_some_and(|suffix| suffix.starts_with('.'))
+                    })
+                })
+                .filter_map(ast_registered_operation)
+                .collect();
+        }
+        cache
+    }
+
     fn check(&self, obligation: &Obligation<'_>) -> StaticBoolean {
         let Some((bin, request)) = LEAN_BIN.zip(Request::new(obligation)) else {
             return StaticBoolean::Unknown;
@@ -101,9 +129,9 @@ fn truth(reply: Option<&CheckedReply>) -> StaticBoolean {
 }
 
 pub(super) struct ProofContext<'a> {
-    cache: &'a ProofCache,
+    cache: &'a ProofCache<'a>,
     function: &'a Function,
-    externals: &'a BTreeMap<String, crate::external::ExternalDefinition>,
+    externals: &'a BTreeMap<String, ExternalDefinition>,
     parameters: BTreeMap<&'a str, usize>,
     assumptions: Vec<Assumption>,
     ast: Option<&'a str>,
@@ -120,11 +148,11 @@ pub(super) struct ProofContext<'a> {
 
 impl<'a> ProofContext<'a> {
     pub(super) fn new(
-        cache: &'a ProofCache,
+        cache: &'a ProofCache<'a>,
         function: &'a Function,
         signature: &FunctionSignature,
         source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
-        externals: &'a BTreeMap<String, crate::external::ExternalDefinition>,
+        externals: &'a BTreeMap<String, ExternalDefinition>,
     ) -> Self {
         let mut parameters = BTreeMap::new();
         if LEAN_BIN.is_some() {
@@ -403,6 +431,7 @@ impl<'a> ProofContext<'a> {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             api_operations: ast_api_operations(),
+            registered_operations: &self.cache.registered_operations,
         })
     }
 

@@ -2,14 +2,17 @@
 
 use std::sync::OnceLock;
 
+use efct_model::{Effect, ExternalEffect, PartialBehavior};
 use efct_protocol::SourceSpan;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::api_model::{self, ApiEffect, ApiSignatureType, Operation, OperationEffects};
+use crate::api_model::{self, ApiEffect, Operation, OperationEffects};
+use crate::external::{ExternalDefinition, TrustLevel};
+use crate::types::Type;
 
 pub(super) const VERSION: u8 = 1;
-pub(super) const AST_VERSION: u8 = 12;
+pub(super) const AST_VERSION: u8 = 13;
 const LEAN_REVISION: &str = "68218e876d2a38b1985b8590fff244a83c321783";
 
 #[derive(Serialize)]
@@ -138,16 +141,17 @@ pub(super) struct AstObligation<'a> {
     pub allowed_raises: &'a [&'a str],
     pub allowed_group_leaves: &'a [&'a str],
     pub registered_symbols: &'a [&'a str],
-    pub api_operations: &'a [AstApiOperation],
+    pub api_operations: &'a [AstApiOperation<'a>],
+    pub registered_operations: &'a [AstApiOperation<'a>],
 }
 
 #[derive(Serialize)]
-pub(super) struct AstApiOperation {
-    name: &'static str,
-    parameters: Vec<&'static str>,
-    returns: &'static str,
+pub(super) struct AstApiOperation<'a> {
+    name: &'a str,
+    parameters: Vec<AstValueKind>,
+    returns: AstValueKind,
     external: Vec<&'static str>,
-    raises: Vec<&'static str>,
+    raises: Vec<&'a str>,
     diverges: bool,
     mode: Option<AstApiMode>,
 }
@@ -158,20 +162,58 @@ struct AstApiMode {
     literals: &'static [&'static str],
 }
 
-fn ast_api_type(kind: ApiSignatureType) -> Option<&'static str> {
-    match kind {
-        ApiSignatureType::None => Some("none"),
-        ApiSignatureType::Bool => Some("bool"),
-        ApiSignatureType::Int => Some("int"),
-        ApiSignatureType::Str => Some("str"),
-        ApiSignatureType::Bytes => Some("bytes"),
-        ApiSignatureType::External(_) => Some("opaque"),
-        _ => None,
+#[derive(Serialize)]
+#[serde(tag = "kind", content = "args", rename_all = "snake_case")]
+enum AstValueKind {
+    Unit,
+    Bool,
+    Int,
+    Str,
+    Bytes,
+    Opaque,
+    Tuple(Vec<Self>),
+    Variadic(Box<Self>),
+    Optional(Box<Self>),
+    FrozenSet(Box<Self>),
+    FrozenMap(Box<Self>, Box<Self>),
+    Result(Box<Self>, Box<Self>),
+}
+
+impl AstValueKind {
+    fn scalar(kind: &Type) -> Option<Self> {
+        match kind {
+            Type::None => Some(Self::Unit),
+            Type::Bool => Some(Self::Bool),
+            Type::Int => Some(Self::Int),
+            Type::Str => Some(Self::Str),
+            Type::Bytes => Some(Self::Bytes),
+            _ => None,
+        }
+    }
+
+    fn data(kind: &Type) -> Option<Self> {
+        match kind {
+            Type::TupleFixed(items) => Some(Self::Tuple(
+                items.iter().map(Self::data).collect::<Option<_>>()?,
+            )),
+            Type::TupleVariadic(item) => Some(Self::Variadic(Box::new(Self::scalar(item)?))),
+            Type::Option(item) => Some(Self::Optional(Box::new(Self::data(item)?))),
+            Type::FrozenSet(item) => Some(Self::FrozenSet(Box::new(Self::scalar(item)?))),
+            Type::FrozenMap(key, value) => Some(Self::FrozenMap(
+                Box::new(Self::scalar(key)?),
+                Box::new(Self::scalar(value)?),
+            )),
+            Type::Result(success, failure) => Some(Self::Result(
+                Box::new(Self::data(success)?),
+                Box::new(Self::data(failure)?),
+            )),
+            _ => Self::scalar(kind),
+        }
     }
 }
 
-pub(super) fn ast_api_operations() -> &'static [AstApiOperation] {
-    static OPERATIONS: OnceLock<Vec<AstApiOperation>> = OnceLock::new();
+pub(super) fn ast_api_operations() -> &'static [AstApiOperation<'static>] {
+    static OPERATIONS: OnceLock<Vec<AstApiOperation<'static>>> = OnceLock::new();
     OPERATIONS.get_or_init(|| {
         api_model::operations()
             .flat_map(|operation| match operation.effects {
@@ -207,24 +249,24 @@ fn ast_api_operation(
     operation: &Operation,
     effects: &[ApiEffect],
     mode: Option<AstApiMode>,
-) -> Option<AstApiOperation> {
+) -> Option<AstApiOperation<'static>> {
+    let returns = match operation.returns.to_type() {
+        Type::External(_) => AstValueKind::Opaque,
+        kind => AstValueKind::data(&kind)?,
+    };
     let mut model = AstApiOperation {
         name: operation.name,
         parameters: operation
             .parameters
             .iter()
-            .map(|kind| ast_api_type(*kind))
+            .map(|kind| AstValueKind::data(&kind.to_type()))
             .collect::<Option<_>>()?,
-        returns: ast_api_type(operation.returns)?,
+        returns,
         external: Vec::new(),
         raises: Vec::new(),
         diverges: false,
         mode,
     };
-    // Using an opaque value as an argument requires its nominal type.
-    if model.parameters.contains(&"opaque") {
-        return None;
-    }
     for effect in effects {
         match *effect {
             ApiEffect::External(effect) => model.external.push(effect.as_str()),
@@ -233,6 +275,41 @@ fn ast_api_operation(
         }
     }
     Some(model)
+}
+
+pub(super) fn ast_registered_operation(
+    definition: &ExternalDefinition,
+) -> Option<AstApiOperation<'_>> {
+    let mut operation = AstApiOperation {
+        name: &definition.path,
+        parameters: definition
+            .parameters
+            .iter()
+            .map(AstValueKind::data)
+            .collect::<Option<_>>()?,
+        returns: AstValueKind::data(&definition.returns)?,
+        external: Vec::new(),
+        raises: Vec::new(),
+        diverges: false,
+        mode: None,
+    };
+    for effect in &definition.effects {
+        match effect {
+            Effect::External(effect) => operation.external.push(effect.as_str()),
+            Effect::Partial(PartialBehavior::Diverge) => operation.diverges = true,
+            Effect::Partial(PartialBehavior::Raise(exception))
+                if crate::exceptions::resolve_builtin_exception(exception.as_str()).is_some()
+                    && exception.as_str() != "builtins.ExceptionGroup" =>
+            {
+                operation.raises.push(exception.as_str());
+            }
+            Effect::Partial(_) => return None,
+        }
+    }
+    if matches!(definition.trust, TrustLevel::Unsafe(_)) {
+        operation.external.push(ExternalEffect::Unsafe.as_str());
+    }
+    Some(operation)
 }
 
 pub(super) struct Request {
