@@ -79,9 +79,19 @@ jobs:
         run: efct --version
 
   lean:
-    name: Ubuntu / CPython 3.13 and Lean 4.31.0
+    name: Ubuntu / CPython 3.13 and Lean 4.31.0 (${{ matrix.suite }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: Proof fixtures
+            test_paths: tests/integration/analyzer/test_lean_guard.py
+          - suite: Analyzer
+            test_paths: tests/integration/analyzer --ignore=tests/integration/analyzer/test_lean_guard.py
+          - suite: Runtime and other tests
+            test_paths: tests --ignore=tests/integration/analyzer
     env:
       EFCT_TEST_LEAN: "1"
     steps:
@@ -119,4 +129,4 @@ jobs:
           python -m pip install --no-deps dist/efct-*.whl
 
       - name: Run Python tests with Lean
-        run: python -m pytest
+        run: python -m pytest ${{ matrix.test_paths }}
