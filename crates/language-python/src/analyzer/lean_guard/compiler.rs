@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::protocol::{CheckedReply, Request};
 
 #[cfg(unix)]
-const CHECKER: &str = include_str!("checker.lean");
+const CHECKER: &str = concat!(include_str!("prelude.lean"), include_str!("checker.lean"));
 
 #[cfg(unix)]
 const PROOF: &str = "
@@ -30,7 +30,7 @@ fn lean_literal(request: &Request) -> Option<String> {
 }
 
 #[cfg(unix)]
-const AST_CHECKER: &str = include_str!("ast.lean");
+const AST_CHECKER: &str = concat!(include_str!("prelude.lean"), include_str!("ast.lean"));
 
 #[cfg(unix)]
 const AST_PROOF: &str = "
@@ -51,7 +51,7 @@ theorem efct_ast_total : EfctAst.Total efct_ast_program := by
     Int.natCast_add, Int.ofNat_zero, Nat.succ.injEq, Nat.succ_ne_zero, Nat.reduceLT,
     if_true, if_false, EfctAst.Failure.matches, EfctAst.ExceptionKind.matches,
     decide_eq_true_eq]
-  all_goals (repeat' first | (split <;> simp_all) | omega)
+  all_goals (repeat' first | (split <;> simp_all) | omega | (efct_squares; omega))
 ";
 
 #[cfg(unix)]

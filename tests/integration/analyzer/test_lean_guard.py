@@ -754,6 +754,20 @@ assert lookup((10, 20), 2) == 0
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("adjustment", [1, -1])
+def test_ast_proves_nonzero_square_formed_by_local_assignment(adjustment: int) -> None:
+    result = diagnostics(
+        fixture(
+            "    offset = y + 1\n"
+            f"    return x // (offset * offset + ({adjustment}))"
+        )
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
 @pytest.mark.parametrize("alias", ["from arithmetic import divide as quotient", "import arithmetic as lib"])
 @pytest.mark.parametrize("safe", [True, False])
 def test_ast_specializes_imported_project_calls(

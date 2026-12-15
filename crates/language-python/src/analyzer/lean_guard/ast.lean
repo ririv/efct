@@ -1,13 +1,3 @@
-import Lean.Data.Json
-import Lean.Elab.BuiltinCommand
-import Lean.Elab.Deriving.ToExpr
-import Lean.Elab.Tactic.Omega
-import Lean.Util.CollectAxioms
-
-set_option warningAsError true
-set_option Elab.async false
-set_option maxHeartbeats 100000
-
 namespace EfctAst
 open Lean Meta Elab
 

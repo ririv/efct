@@ -79,7 +79,9 @@ returns normally. For example, `return x // (y + 1)` is safe in a handler for
 Lean checks that evaluation returns normally for every allowed input
 without reaching a modeled console operation. The evaluator defines signed
 integer division, modulo, positive and negative tuple indices, and evaluation
-of call arguments before the callee body. It treats a reached `print`
+of call arguments before the callee body. The whole-function proof uses
+nonnegativity of integer squares, including squares computed from local values.
+It treats a reached `print`
 statement as outside pure evaluation, so a proof can establish that such a
 statement is unreachable. The Rust analyzer still validates call targets and
 the runtime checks their identities.
