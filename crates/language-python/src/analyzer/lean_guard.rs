@@ -17,6 +17,8 @@ use efct_protocol::{
 };
 
 use crate::EXPERIMENTAL_LEAN_BIN as LEAN_BIN;
+use efct_model::{Effect, EffectFormula, EffectTerm, PartialBehavior};
+
 use crate::hir::{Expression, Function, Statement};
 use crate::types::Type;
 
@@ -102,6 +104,8 @@ pub(super) struct ProofContext<'a> {
     source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
     ast_totality: Cell<Option<bool>>,
     builtin_len: bool,
+    builtin_sum: bool,
+    builtin_frozen_set: bool,
     builtin_range: bool,
     builtin_exceptions: bool,
 }
@@ -140,6 +144,7 @@ impl<'a> ProofContext<'a> {
                         statement,
                         Statement::Return { .. }
                             | Statement::If { .. }
+                            | Statement::Match { .. }
                             | Statement::Assign { .. }
                             | Statement::AnnotatedAssignment { .. }
                             | Statement::AugmentedAssignment { .. }
@@ -147,6 +152,7 @@ impl<'a> ProofContext<'a> {
                             | Statement::For { .. }
                             | Statement::While { .. }
                             | Statement::Try { .. }
+                            | Statement::With { .. }
                             | Statement::Raise { .. }
                             | Statement::Expression { .. }
                             | Statement::Pass(_)
@@ -162,6 +168,8 @@ impl<'a> ProofContext<'a> {
             source_modules,
             ast_totality: Cell::new(None),
             builtin_len: !externals.contains_key("len"),
+            builtin_sum: !externals.contains_key("sum"),
+            builtin_frozen_set: !externals.contains_key("frozenset"),
             builtin_range: !externals.contains_key("range"),
             builtin_exceptions: !externals
                 .keys()
@@ -283,18 +291,45 @@ impl<'a> ProofContext<'a> {
     }
 
     pub(super) fn ast_proves_totality(&self) -> bool {
-        let Some(ast) = self.ast else {
-            return false;
-        };
         if let Some(total) = self.ast_totality.get() {
             return total;
         }
+        let total = self.ast_proves_effects(&[], &[]);
+        self.ast_totality.set(Some(total));
+        total
+    }
+
+    pub(super) fn ast_proves_raises(&self, declared: &EffectFormula) -> bool {
+        let mut ordinary = Vec::new();
+        let mut group_leaves = Vec::new();
+        for term in declared.iter() {
+            let (allowed, exception) = match term {
+                EffectTerm::Concrete(Effect::Partial(PartialBehavior::Raise(exception))) => {
+                    (&mut ordinary, exception)
+                }
+                EffectTerm::Concrete(Effect::Partial(PartialBehavior::RaiseGroup(exception))) => {
+                    (&mut group_leaves, exception)
+                }
+                _ => continue,
+            };
+            if let Some(name) = exception.as_str().strip_prefix("builtins.") {
+                allowed.push(name);
+            }
+        }
+        (!ordinary.is_empty() || !group_leaves.is_empty())
+            && self.ast_proves_effects(&ordinary, &group_leaves)
+    }
+
+    fn ast_proves_effects(&self, allowed_raises: &[&str], allowed_group_leaves: &[&str]) -> bool {
+        let Some(ast) = self.ast else {
+            return false;
+        };
         let module = self
             .function
             .name
             .rsplit_once('.')
             .map_or("__single__", |(module, _)| module);
-        let total = self.cache.check_ast(&AstObligation {
+        self.cache.check_ast(&AstObligation {
             version: AST_VERSION,
             function_span: self.function.span,
             module,
@@ -304,11 +339,13 @@ impl<'a> ProofContext<'a> {
             .then_some(ast),
             project_sources: self.source_modules,
             builtin_len: self.builtin_len,
+            builtin_sum: self.builtin_sum,
+            builtin_frozen_set: self.builtin_frozen_set,
             builtin_range: self.builtin_range,
             builtin_exceptions: self.builtin_exceptions,
-        });
-        self.ast_totality.set(Some(total));
-        total
+            allowed_raises,
+            allowed_group_leaves,
+        })
     }
 
     pub(super) fn nonzero(&self, expression: &Expression) -> bool {
@@ -395,17 +432,22 @@ impl<'a> ProofContext<'a> {
     }
 }
 
+fn ast_scalar_type(kind: &Type) -> bool {
+    matches!(
+        kind,
+        Type::Int | Type::Bool | Type::None | Type::Str | Type::Bytes
+    )
+}
+
 fn ast_value_type(kind: &Type) -> bool {
     match kind {
-        Type::Int | Type::Bool | Type::None | Type::Str | Type::Bytes => true,
+        Type::FrozenSet(element) | Type::TupleVariadic(element) => ast_scalar_type(element),
+        Type::FrozenMap(key, value) => ast_scalar_type(key) && ast_scalar_type(value),
         Type::TupleFixed(elements) => elements.iter().all(ast_value_type),
-        Type::TupleVariadic(element) => {
-            matches!(
-                element.as_ref(),
-                Type::Int | Type::Bool | Type::None | Type::Str | Type::Bytes
-            )
-        }
-        _ => false,
+        Type::Option(element) => ast_value_type(element),
+        Type::Result(success, failure) => ast_value_type(success) && ast_value_type(failure),
+        Type::Record { fields, .. } => fields.iter().all(|(_, kind)| ast_value_type(kind)),
+        _ => ast_scalar_type(kind),
     }
 }
 

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use efct_engine::{
-    CallEdge, DirectEffectOrigin, infer_effect_fixed_point, record_recursive_divergence,
+    CallEdge, DirectEffectOrigin, FunctionEffects, infer_effect_fixed_point,
+    record_recursive_divergence,
 };
 use efct_model::{
     Diagnostic, Effect, EffectFormula, EffectSet, EffectTerm, EffectVariable, ExceptionId,
@@ -380,7 +381,7 @@ fn analyze_module(
     let analyzed_functions = bodies.keys().cloned().collect();
     record_python_recursive_divergence(module, &signatures, &mut bodies, &analyzed_functions);
     let valid_functions = reject_calls_to_invalid_functions(module, &bodies, &mut diagnostics);
-    let actual_effects = infer_effect_fixed_point(&bodies, &valid_functions);
+    let actual_effects = environment.refine_declared_effects(&mut bodies, &valid_functions);
     verify_effect_declarations(
         module,
         &signatures,
@@ -423,6 +424,16 @@ fn analyze_module(
     }
 }
 
+fn call_references(calls: BTreeSet<CallEdge>) -> BTreeSet<CallEdge> {
+    calls
+        .into_iter()
+        .map(|edge| match edge {
+            CallEdge::Invoke { target, span, .. } => CallEdge::Reference { target, span },
+            reference @ CallEdge::Reference { .. } => reference,
+        })
+        .collect()
+}
+
 fn record_python_recursive_divergence(
     module: &Module,
     signatures: &BTreeMap<String, FunctionSignature>,
@@ -447,6 +458,63 @@ struct AnalysisEnvironment<'a> {
 }
 
 impl AnalysisEnvironment<'_> {
+    fn refine_declared_effects(
+        &self,
+        bodies: &mut BTreeMap<String, FunctionEffects>,
+        valid: &BTreeSet<String>,
+    ) -> BTreeMap<String, EffectFormula> {
+        let actual = infer_effect_fixed_point(bodies, valid);
+        if crate::EXPERIMENTAL_LEAN_BIN.is_none() {
+            return actual;
+        }
+        let mut refined = false;
+        for function in &self.module.functions {
+            if !valid.contains(&function.name) {
+                continue;
+            }
+            let signature = &self.signatures[&function.name];
+            if !matches!(signature.declaration, FunctionDeclaration::BoundedPure(_)) {
+                continue;
+            }
+            let covers = |effect| {
+                validation::is_covered(effect, &signature.declared_effects, self.exceptions)
+            };
+            let inferred = &actual[&function.name];
+            if inferred.iter().all(covers) {
+                continue;
+            }
+            let proof = lean_guard::ProofContext::new(
+                &self.lean_proofs,
+                function,
+                signature,
+                self.source_modules,
+                self.externals,
+            );
+            if !proof.ast_proves_totality() && !proof.ast_proves_raises(&signature.declared_effects)
+            {
+                continue;
+            }
+
+            // Both analyses bound the effects. Keep the inferred exceptions
+            // that the proof permits, including the more specific subclasses.
+            let body = bodies.get_mut(&function.name).expect("validated function");
+            body.direct = validation::intersect_effects(
+                inferred,
+                &signature.declared_effects,
+                self.exceptions,
+            );
+            body.direct_origins
+                .retain(|effect, _| body.direct.iter().any(|retained| retained == effect));
+            body.calls = call_references(std::mem::take(&mut body.calls));
+            refined = true;
+        }
+        if refined {
+            infer_effect_fixed_point(bodies, valid)
+        } else {
+            actual
+        }
+    }
+
     fn analyze_bodies(
         &self,
         diagnostics: &mut Vec<Diagnostic>,

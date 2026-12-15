@@ -775,6 +775,398 @@ def check(values: tuple[int, ...]) -> None:
         assert any("IndexError" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("divisor_offset", [2, 3])
+def test_ast_local_list_mutation_updates_live_aliases(divisor_offset: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(x: int) -> int:
+    values = [2]
+    alias = values
+    alias.append(1)
+    values = [10]
+    return x // (sum(alias) - {divisor_offset}) + len(values)
+"""
+    )
+    if LEAN_ENABLED and divisor_offset == 2:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_does_not_discard_a_list_update_in_an_unbounded_loop() -> None:
+    result = diagnostics(
+        """from efct import pure
+
+@pure()
+def calculate(x: int, count: int) -> int:
+    values = [1]
+    alias = values
+    for index in range(count):
+        alias.append(index)
+    return x // (len(values) - 2)
+"""
+    )
+    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [1, 0])
+def test_ast_checks_construction_and_field_reads_of_frozen_records(adjustment: int) -> None:
+    result = diagnostics(
+        f"""from dataclasses import dataclass
+
+import efct
+
+@efct.pure
+@dataclass(frozen=True, slots=True)
+class Point:
+    x: int
+    y: int
+
+@efct.pure()
+def calculate(point: Point) -> Point:
+    square = point.y * point.y
+    return Point(point.x // (square + {adjustment}), point.y)
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [1, 0])
+def test_ast_checks_both_result_pattern_branches(adjustment: int) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.pure()
+def calculate(result: efct.Result[int, str]) -> int:
+    match result:
+        case efct.Ok():
+            value = result.value
+            return value // (value * value + {adjustment})
+        case efct.Err(_):
+            return 0
+
+@efct.pure()
+def wrap(value: int) -> int:
+    return calculate(efct.Ok(value))
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("element", [1, 2])
+def test_ast_compares_frozen_sets_by_membership(element: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(x: int) -> int:
+    first = frozenset((x, x + {element}))
+    second = frozenset((x + 1, x, x))
+    if first != second:
+        print("different members")
+    return x
+"""
+    )
+    if LEAN_ENABLED and element == 1:
+        assert result == []
+    else:
+        assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("recovery", [1, 0])
+def test_ast_preserves_duplicate_frozen_map_key_flow(recovery: int) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.pure()
+def calculate(x: int, divisor: int, key: str) -> int:
+    value = divisor
+    try:
+        efct.FrozenMap(((key, 1), (key, 2)))
+    except ValueError:
+        if value == 0:
+            value = {recovery}
+    return x // value
+"""
+    )
+    if LEAN_ENABLED and recovery == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [1, 0])
+def test_ast_checks_symbolic_frozen_map_lookup(adjustment: int) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.pure()
+def calculate(mapping: efct.FrozenMap[str, int], key: str) -> int:
+    try:
+        value = mapping[key]
+    except LookupError:
+        value = 0
+    return 1 // (value * value + {adjustment})
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [1, -1])
+def test_ast_checks_calls_with_optional_inputs_and_returns(adjustment: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def keep(value: int | None) -> int | None:
+    return value
+
+@pure()
+def calculate(x: int, value: int | None) -> int | None:
+    if x < 0:
+        return keep(value)
+    offset = x + 1
+    return x // (offset * offset + ({adjustment}))
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("comparison", ["<=", "<"])
+def test_ast_checks_the_body_against_declared_raises(comparison: str) -> None:
+    result = diagnostics(
+        f"""from efct import partial, pure
+
+@pure(partial.Raise(ValueError))
+def calculate(x: int, divisor: int) -> int:
+    if divisor {comparison} 0:
+        raise ValueError("nonpositive divisor")
+    return x // divisor
+"""
+    )
+    if LEAN_ENABLED and comparison == "<=":
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_declared_raise_is_still_visible_to_callers() -> None:
+    result = diagnostics(
+        """from efct import partial, pure
+
+@pure(partial.RaiseGroup(ValueError))
+def calculate(x: int, divisor: int) -> int:
+    if divisor <= 0:
+        raise ExceptionGroup("nonpositive divisor", (ValueError(),))
+    return x // divisor
+
+@pure()
+def caller(x: int, divisor: int) -> int:
+    return calculate(x, divisor)
+"""
+    )
+    if LEAN_ENABLED:
+        assert all(item["function"] == "caller" for item in result)
+        assert any("ValueError" in str(item["message"]) for item in result)
+        assert not any("ZeroDivisionError" in str(item["message"]) for item in result)
+    else:
+        assert any(
+            item["function"] == "calculate" and "ZeroDivisionError" in str(item["message"])
+            for item in result
+        )
+
+
+@pytest.mark.parametrize("step", [3, -3])
+def test_ast_proves_while_progress_for_unbounded_integer_inputs(step: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(count: int) -> int:
+    total = 0
+    while count > 0:
+        total += count
+        count -= ({step})
+    return total
+"""
+    )
+    if LEAN_ENABLED and step == 3:
+        assert result == []
+    else:
+        assert any("diverge" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_ast_carries_integer_locals_through_a_variable_length_loop(extra: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def sum_values(values: tuple[int, ...]) -> int:
+    total = 0
+    for index in range(len(values) + {extra}):
+        total += values[index]
+    return total
+"""
+    )
+    if LEAN_ENABLED and extra == 0:
+        assert result == []
+    else:
+        assert any("IndexError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("step", [3, -3])
+def test_ast_proves_recursion_with_a_computed_guard(step: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(total: int, count: int) -> int:
+    if count + 1 <= 1:
+        return total
+    return calculate(total + count, count - ({step}))
+"""
+    )
+    if LEAN_ENABLED and step == 3:
+        assert result == []
+    else:
+        assert any("diverge" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [0, -1])
+def test_ast_checks_recursive_progress_and_division_together(adjustment: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(count: int) -> int:
+    divisor = count + ({adjustment})
+    if count <= 0:
+        return 0
+    return (count // divisor) + calculate(count - 1)
+"""
+    )
+    if LEAN_ENABLED and adjustment == 0:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("recovery", [1, 0])
+def test_ast_suppression_keeps_assignments_before_an_exception(recovery: int) -> None:
+    result = diagnostics(
+        f"""from contextlib import suppress
+
+from efct import pure
+
+@pure()
+def calculate(x: int, y: int) -> int:
+    divisor = y
+    with suppress(ArithmeticError):
+        if y == 0:
+            divisor = {recovery}
+        x // y
+    return x // divisor
+"""
+    )
+    if LEAN_ENABLED and recovery == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("selector", ["ConfigError", "TypeError"])
+def test_ast_resolves_custom_exception_inheritance(selector: str) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+class ConfigError(ValueError):
+    pass
+
+class MissingConfig(ConfigError):
+    pass
+
+@pure()
+def calculate(x: int, y: int) -> int:
+    divisor = y
+    try:
+        if y == 0:
+            divisor = 1
+            raise MissingConfig("missing")
+    except {selector}:
+        pass
+    return x // divisor
+"""
+    )
+    if LEAN_ENABLED and selector == "ConfigError":
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [1, -1])
+def test_ast_except_star_matches_nested_leaves(adjustment: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(x: int, y: int) -> int:
+    offset = y
+    try:
+        raise ExceptionGroup(
+            "outer", (ValueError("value"), ExceptionGroup("inner", (TypeError("type"),)))
+        )
+    except* ValueError:
+        offset += 1
+    except* TypeError:
+        pass
+    return x // (offset * offset + ({adjustment}))
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("suppressed", ["ValueError", "TypeError"])
+def test_ast_suppress_subtracts_only_matching_group_leaves(suppressed: str) -> None:
+    result = diagnostics(
+        f"""from contextlib import suppress
+
+from efct import pure
+
+@pure()
+def calculate(x: int) -> int:
+    divisor = 0
+    try:
+        with suppress({suppressed}):
+            raise ExceptionGroup("errors", (ValueError("value"), TypeError("type")))
+    except* TypeError:
+        divisor = 1
+    return x // divisor
+"""
+    )
+    if LEAN_ENABLED and suppressed == "ValueError":
+        assert result == []
+    else:
+        assert result
+
+
 @pytest.mark.parametrize("offset", [-1, 1])
 def test_ast_checks_each_element_of_a_variadic_tuple_loop(offset: int) -> None:
     result = diagnostics(

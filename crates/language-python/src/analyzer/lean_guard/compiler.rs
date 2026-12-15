@@ -1,5 +1,8 @@
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::path::Path;
+
 use super::protocol::{CheckedReply, Request};
 
 #[cfg(unix)]
@@ -34,32 +37,56 @@ const AST_CHECKER: &str = concat!(include_str!("prelude.lean"), include_str!("as
 
 #[cfg(unix)]
 const AST_PROOF: &str = "
-set_option linter.unusedSimpArgs false in
-theorem efct_ast_total : EfctAst.Total efct_ast_program := by
-  intro input
-  simp only [efct_ast_program, EfctAst.Term.eval, EfctAst.Arithmetic.eval, EfctAst.Relation.eval,
+macro \"efct_ast_simplify\" : tactic => `(tactic|
+  simp only [EfctAst.Term.eval, EfctAst.Arithmetic.eval, EfctAst.Relation.eval,
     EfctAst.bindIf, EfctAst.bindOk, EfctAst.bindError,
     EfctAst.completedIf, EfctAst.completedOk, EfctAst.completedError,
     EfctAst.attemptIf, EfctAst.attemptOk, EfctAst.attemptRaised,
-    EfctAst.Value.asInt, EfctAst.Value.asBool,
-    EfctAst.Value.length, EfctAst.Value.concatenate, EfctAst.Value.iterationCount,
+    EfctAst.Value.asInt, EfctAst.Value.asBool, EfctAst.Value.isNone, EfctAst.Value.unwrap,
+    EfctAst.Value.resultIsOk, EfctAst.Value.resultPayload,
+    EfctAst.Value.asKey, EfctAst.Value.freeze, EfctAst.keysOf, EfctAst.sameMembers,
+    EfctAst.Value.lookupKey, EfctAst.lookupEntry, EfctAst.buildMap,
+    EfctAst.Key.integer.injEq, EfctAst.Key.text.injEq, EfctAst.Key.bytes.injEq,
+    List.reverse_cons, List.reverse_nil, eq_self,
+    EfctAst.Value.length, EfctAst.Value.sum, EfctAst.sumValues, EfctAst.Value.concatenate, EfctAst.Value.iterationCount,
     EfctAst.Value.iterationElement, EfctAst.makeRange,
     EfctAst.Relation.compareValues, EfctAst.Relation.ordered, EfctAst.compareUnits,
     EfctAst.Value.asTuple, EfctAst.Value.subscript, EfctAst.Value.atOffset, EfctAst.Value.atPosition,
     EfctAst.signedOffset, EfctAst.Value.tupleElement,
+    EfctAst.integers, EfctAst.recursiveLocals, EfctAst.Eval.callBelow, EfctAst.rank,
+    List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some,
     EfctAst.extend, Int.reduceEq, Int.reduceLT, Int.reduceLE, Int.reduceAdd,
     List.length_cons, List.length_nil, List.length_append, List.cons_append, List.nil_append,
-    Int.natCast_add, Int.ofNat_zero, Int.toNat_natCast, Int.sub_zero, Int.mul_one, Int.zero_add,
-    Nat.succ.injEq, Nat.succ_ne_zero, Nat.reduceLT,
+    Int.natCast_add, Int.ofNat_zero, Int.ofNat_eq_natCast, Int.toNat_natCast, Int.sub_zero, Int.zero_sub, Int.mul_one, Int.zero_add, Int.add_zero,
+    Nat.succ.injEq, Nat.succ_ne_zero, Nat.reduceEqDiff, Nat.reduceLT, Nat.reduceSub, Nat.reduceAdd,
+    Bool.false_eq_true, Bool.true_and, Bool.false_and, Bool.not_true, Bool.not_false, decide_true, decide_false,
     if_true, if_false, List.any_cons, List.any_nil, Bool.true_or, Bool.false_or,
-    EfctAst.ExceptionKind.matches,
-    decide_eq_true_eq]
+    Bool.or_true, Bool.or_false, Bool.and_true, Bool.and_false,
+    EfctAst.ExceptionKind.matches, EfctAst.ExceptionKind.allowed, List.all_cons, List.all_nil,
+    EfctAst.ExceptionKind.partition, EfctAst.ExceptionKind.suppress,
+    EfctAst.ExceptionKind.merge, EfctAst.ExceptionKind.leaves, EfctAst.ExceptionKind.nonemptyGroup,
+    EfctAst.Value.asException, EfctAst.Value.optionalException, EfctAst.Value.fromException,
+    EfctAst.exceptionLeaves, EfctAst.loadExceptions, Option.toList, EfctAst.sameExceptionName, String.reduceBEq, Prod.fst, List.flatMap_cons, List.flatMap_nil,
+    List.filter_cons, List.filter_nil, Prod.snd,
+    decide_eq_true_eq])
+set_option linter.unusedSimpArgs false in
+theorem efct_ast_total : EfctAst.Total efct_ast_program := by
+  intro input
+  unfold efct_ast_program
+  efct_ast_simplify
   all_goals
     repeat' first
+      | apply EfctAst.completedRecursion <;> intros <;> (try efct_ast_simplify)
+      | apply EfctAst.completedRecursionBind <;> intros <;> (try efct_ast_simplify)
+      | apply EfctAst.completedRecursionAttempt <;> intros <;> (try efct_ast_simplify)
+      | apply EfctAst.completedLoopBind <;> intros <;> (try efct_ast_simplify)
+      | apply EfctAst.completedFoldBind <;> intros <;> (try efct_ast_simplify)
       | apply EfctAst.completedIterationBind <;> intros
       | apply EfctAst.completedIterationAttempt <;> intros
-      | split <;> simp_all [EfctAst.completedOk, EfctAst.completedError]
+      | split <;> (try simp only [Decidable.not_not] at *) <;>
+        (first | rfl | (try simp only [EfctAst.completedOk, EfctAst.completedError, if_pos, if_neg, *]))
       | rfl
+      | contradiction
       | omega
       | efct_squares; omega
 ";
@@ -71,14 +98,26 @@ pub(super) fn check_ast(bin: &str, request: &Request, remaining: Duration) -> Op
     }
     let payload = ast_literal(&request.payload)?;
     let digest = &request.sha256;
-    let source = format!(
-        "{AST_CHECKER}\ndef efct_ast_program : EfctAst.Term := efct_decode_ast {payload}\n{AST_PROOF}\nefct_audit_ast {payload} \"{digest}\"\n"
+    let proof = format!(
+        "def efct_ast_program : EfctAst.Term := efct_decode_ast {payload}\n{AST_PROOF}\nefct_audit_ast {payload} \"{digest}\"\n"
     );
+    #[cfg(efct_precompiled_ast)]
+    if let Some(checker) = precompiled::Checker::stage() {
+        let imports = "import EfctAst\nset_option warningAsError true\nset_option Elab.async false\nset_option maxHeartbeats 100000\n";
+        return run(
+            bin,
+            request,
+            &format!("{imports}{proof}"),
+            remaining.min(Duration::from_secs(20)),
+            Some(checker.path()),
+        );
+    }
     run(
         bin,
         request,
-        &source,
+        &format!("{AST_CHECKER}\n{proof}"),
         remaining.min(Duration::from_secs(20)),
+        None,
     )
 }
 
@@ -102,12 +141,23 @@ fn audit(
 ) -> Option<CheckedReply> {
     let digest = &request.sha256;
     let source = format!("{CHECKER}\n{theorem}\nefct_audit {payload} \"{digest}\"\n");
-    run(bin, request, &source, remaining.min(Duration::from_secs(5)))
+    run(
+        bin,
+        request,
+        &source,
+        remaining.min(Duration::from_secs(5)),
+        None,
+    )
 }
 
 #[cfg(unix)]
-fn run(bin: &str, request: &Request, source: &str, remaining: Duration) -> Option<CheckedReply> {
-    use std::path::Path;
+fn run(
+    bin: &str,
+    request: &Request,
+    source: &str,
+    remaining: Duration,
+    import_path: Option<&Path>,
+) -> Option<CheckedReply> {
     use std::process::Command;
 
     let bin = Path::new(bin);
@@ -119,6 +169,9 @@ fn run(bin: &str, request: &Request, source: &str, remaining: Duration) -> Optio
         .args(["--stdin", "-j", "1", "-M", "2048"])
         .current_dir(directory)
         .env_clear();
+    if let Some(import_path) = import_path {
+        command.env("LEAN_PATH", import_path);
+    }
     let reply = unix::exchange(command, source.as_bytes(), remaining)?;
     request.decode_reply(&reply)
 }
@@ -135,6 +188,44 @@ pub(super) fn check_ast(
     _remaining: Duration,
 ) -> Option<CheckedReply> {
     None
+}
+
+#[cfg(all(unix, efct_precompiled_ast))]
+mod precompiled {
+    use std::fs::{self, DirBuilder, File};
+    use std::io::Read;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Path, PathBuf};
+
+    const MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/EfctAst.olean"));
+
+    pub(super) struct Checker(PathBuf);
+
+    impl Checker {
+        pub(super) fn stage() -> Option<Self> {
+            let parent = std::env::temp_dir().canonicalize().ok()?;
+            let mut nonce = [0; 16];
+            File::open("/dev/urandom")
+                .ok()?
+                .read_exact(&mut nonce)
+                .ok()?;
+            let directory = parent.join(format!("efct-lean-{:032x}", u128::from_ne_bytes(nonce)));
+            DirBuilder::new().mode(0o700).create(&directory).ok()?;
+            let checker = Self(directory);
+            fs::write(checker.0.join("EfctAst.olean"), MODULE).ok()?;
+            Some(checker)
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Checker {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 #[cfg(unix)]

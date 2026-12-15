@@ -1,4 +1,5 @@
 import json
+import os
 
 from efct import _core
 from efct.frontend import encode_source
@@ -942,13 +943,17 @@ def item(mapping: efct.FrozenMap[str, int], key: int) -> int:
     )
 
 
-def test_known_frozen_map_entry_still_uses_conservative_key_error_model() -> None:
+def test_known_frozen_map_entry_under_the_active_verifier() -> None:
     source = """import efct
 
 @efct.pure()
 def answer() -> int:
     return efct.FrozenMap((("answer", 42),))["answer"]
 """
+
+    if os.environ.get("EFCT_TEST_LEAN") == "1":
+        assert _diagnostics(source) == []
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (

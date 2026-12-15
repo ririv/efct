@@ -48,22 +48,20 @@ impl FunctionAnalyzer<'_> {
         }
         let calls = std::mem::take(&mut self.calls);
         let direct_origins = std::mem::take(&mut self.direct_origins);
-        if analysis.possible_effects.iter().next().is_some() && self.lean.ast_proves_totality() {
+        let calls_self = calls.iter().any(
+            |edge| matches!(edge, CallEdge::Invoke { target, .. } if target == &self.function.name),
+        );
+        if self.signature.declared_effects.iter().next().is_none()
+            && (calls_self || analysis.possible_effects.iter().next().is_some())
+            && self.lean.ast_proves_totality()
+        {
             // Lean proved this entire body evaluates normally and without a
             // modeled external effect. Preserve dependencies for validation.
             return Some(FunctionEffects {
                 filename: self.filename.to_owned(),
                 direct: EffectFormula::new(),
                 direct_origins: std::collections::BTreeMap::new(),
-                calls: calls
-                    .into_iter()
-                    .map(|edge| match edge {
-                        CallEdge::Invoke { target, span, .. } => {
-                            CallEdge::Reference { target, span }
-                        }
-                        reference @ CallEdge::Reference { .. } => reference,
-                    })
-                    .collect(),
+                calls: super::call_references(calls),
             });
         }
         Some(FunctionEffects {

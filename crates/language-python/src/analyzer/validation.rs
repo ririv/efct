@@ -219,7 +219,7 @@ fn partial_suggestion(declaration: &str, effect: &Effect) -> String {
     }
 }
 
-fn is_covered(
+pub(super) fn is_covered(
     actual: &EffectTerm,
     declared: &EffectFormula,
     exceptions: &ExceptionHierarchy,
@@ -227,6 +227,27 @@ fn is_covered(
     declared
         .iter()
         .any(|declaration| declaration_covers(actual, declaration, exceptions))
+}
+
+pub(super) fn intersect_effects(
+    actual: &EffectFormula,
+    bound: &EffectFormula,
+    exceptions: &ExceptionHierarchy,
+) -> EffectFormula {
+    actual
+        .iter()
+        .flat_map(|actual| {
+            bound.iter().filter_map(move |upper| {
+                if declaration_covers(actual, upper, exceptions) {
+                    Some(actual.clone())
+                } else if declaration_covers(upper, actual, exceptions) {
+                    Some(upper.clone())
+                } else {
+                    None
+                }
+            })
+        })
+        .collect()
 }
 
 fn is_used(
