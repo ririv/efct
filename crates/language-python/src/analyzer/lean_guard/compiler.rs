@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::protocol::{CheckedReply, Request};
 
 #[cfg(unix)]
-const CHECKER: &str = include_str!("checker.lean");
+const CHECKER: &str = concat!(include_str!("prelude.lean"), include_str!("checker.lean"));
 
 #[cfg(unix)]
 const PROOF: &str = "
@@ -30,7 +30,7 @@ fn lean_literal(request: &Request) -> Option<String> {
 }
 
 #[cfg(unix)]
-const AST_CHECKER: &str = include_str!("ast.lean");
+const AST_CHECKER: &str = concat!(include_str!("prelude.lean"), include_str!("ast.lean"));
 
 #[cfg(unix)]
 const AST_PROOF: &str = "
@@ -42,12 +42,16 @@ theorem efct_ast_total : EfctAst.Total efct_ast_program := by
     EfctAst.completedIf, EfctAst.completedOk, EfctAst.completedError,
     EfctAst.handleIf, EfctAst.handleOk, EfctAst.handleError,
     EfctAst.Value.asInt, EfctAst.Value.asBool,
+    EfctAst.Value.length, EfctAst.Value.concatenate,
+    EfctAst.Relation.compareValues, EfctAst.Relation.ordered, EfctAst.compareUnits,
     EfctAst.Value.asTuple, EfctAst.Value.subscript, EfctAst.Value.atOffset, EfctAst.Value.atPosition,
+    EfctAst.signedOffset, EfctAst.Value.tupleElement,
     EfctAst.extend, Int.reduceEq, Int.reduceLT, Int.reduceLE, Int.reduceAdd,
-    List.length_cons, List.length_nil, Int.ofNat_zero, Nat.succ.injEq, Nat.succ_ne_zero,
+    List.length_cons, List.length_nil, List.length_append, List.cons_append, List.nil_append,
+    Int.natCast_add, Int.ofNat_zero, Nat.succ.injEq, Nat.succ_ne_zero, Nat.reduceLT,
     if_true, if_false, EfctAst.Failure.matches, EfctAst.ExceptionKind.matches,
     decide_eq_true_eq]
-  all_goals (repeat' first | (split <;> simp_all) | omega)
+  all_goals (repeat' first | (split <;> simp_all) | omega | (efct_squares; omega))
 ";
 
 #[cfg(unix)]
