@@ -26,7 +26,7 @@ use super::typing::{StaticBoolean, statements_bind_name};
 const MAX_PROOFS: usize = 32;
 const MAX_MODULE_PROOF_TIME: Duration = Duration::from_secs(12);
 const MAX_AST_PROOFS: usize = 16;
-const MAX_MODULE_AST_TIME: Duration = Duration::from_secs(30);
+const MAX_MODULE_AST_TIME: Duration = Duration::from_secs(48);
 const MAX_ASSUMPTIONS: usize = 8;
 const MAX_TERM_DEPTH: usize = 12;
 const MAX_TERM_NODES: usize = 64;
@@ -102,6 +102,8 @@ pub(super) struct ProofContext<'a> {
     source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
     ast_totality: Cell<Option<bool>>,
     builtin_len: bool,
+    builtin_range: bool,
+    builtin_exceptions: bool,
 }
 
 impl<'a> ProofContext<'a> {
@@ -110,7 +112,7 @@ impl<'a> ProofContext<'a> {
         function: &'a Function,
         signature: &FunctionSignature,
         source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
-        builtin_len: bool,
+        externals: &BTreeMap<String, crate::external::ExternalDefinition>,
     ) -> Self {
         let mut parameters = BTreeMap::new();
         if LEAN_BIN.is_some() {
@@ -145,6 +147,7 @@ impl<'a> ProofContext<'a> {
                             | Statement::For { .. }
                             | Statement::While { .. }
                             | Statement::Try { .. }
+                            | Statement::Raise { .. }
                             | Statement::Expression { .. }
                             | Statement::Pass(_)
                     )
@@ -158,7 +161,11 @@ impl<'a> ProofContext<'a> {
             ast,
             source_modules,
             ast_totality: Cell::new(None),
-            builtin_len,
+            builtin_len: !externals.contains_key("len"),
+            builtin_range: !externals.contains_key("range"),
+            builtin_exceptions: !externals
+                .keys()
+                .any(|path| crate::exceptions::resolve_builtin_exception(path).is_some()),
         }
     }
 
@@ -297,6 +304,8 @@ impl<'a> ProofContext<'a> {
             .then_some(ast),
             project_sources: self.source_modules,
             builtin_len: self.builtin_len,
+            builtin_range: self.builtin_range,
+            builtin_exceptions: self.builtin_exceptions,
         });
         self.ast_totality.set(Some(total));
         total

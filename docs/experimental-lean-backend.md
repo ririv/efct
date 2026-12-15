@@ -62,19 +62,23 @@ of integers, strings, and bytes. String operations use Unicode code points,
 and byte operations use byte values. Concatenation and the builtin `len`
 are modeled for both. The evaluator also models length and signed indexing
 for variadic tuples of supported scalar values, including empty tuples.
-It tracks local
-assignments through branches and checks assertions. It supports `for` over
-fixed tuples and proves `while` loops that exit after at most three iterations
-for every input. The proof checks `break`, `continue`, and the loop `else`
-path. It checks the condition again at the iteration limit and fails the
-proof if another iteration is possible.
+It tracks local assignments through branches and checks assertions. It
+supports `for` over fixed tuples and proves `while` loops that exit after at
+most three iterations for every input. The proof checks `break`,
+`continue`, and the loop `else` path. It checks the condition again at the
+iteration limit and fails the proof if another iteration is possible.
+For `range` and variadic tuples, Lean proves safe execution for every
+iteration of bodies that leave local state alone and exit by fallthrough or
+`continue`. That proof covers arbitrary finite lengths, including zero.
 
-Lean also models `ZeroDivisionError` from integer division and modulo and
-`IndexError` from tuple indexing. A `try` containing one `return` can use one
-unbound handler for either built-in exception. The proof carries the condition
-that caused the exception into the handler and checks whether the handler
-returns normally. For example, `return x // (y + 1)` is safe in a handler for
-`ZeroDivisionError` raised by `return x // y`.
+Lean models `ZeroDivisionError` from integer division and modulo,
+`IndexError` from tuple indexing, and supported explicit built-in exceptions.
+Ordinary `try` blocks can use ordered handlers, bound exception names,
+re-raising, `else`, and `finally`. The evaluator carries the locals at the
+raising expression into the handler. A finalizer runs before a pending
+return, exception, `break`, or `continue` takes effect. A return expression
+is evaluated before the finalizer. Assertions are checked both with and
+without CPython optimization.
 
 Lean checks that evaluation returns normally for every allowed input
 without reaching a modeled console operation. The evaluator defines signed
@@ -103,14 +107,15 @@ def safe_divide(x: int, divisor: int) -> int:
 ```
 
 The request is bound to the source ASTs, module name, function span, and
-pinned Lean revision. Efct also checks whether external symbol definitions override the
-builtin `len` before authorizing its length model. The CPython frontend,
+pinned Lean revision. Efct checks external symbol definitions for
+overrides of `len`, `range`, and built-in exceptions before using the
+corresponding models. The CPython frontend,
 the correspondence between the Lean evaluator and CPython, and runtime
 exact-type and dependency contracts are part of the trust boundary. Existing
 HIR obligations and ordinary analysis handle constructs outside the AST
-fragment, including recursion, general exception handlers, dynamically sized loops,
-and external APIs. A project AST snapshot over the request budget can still
-use module-local proofs.
+fragment, including recursion, exception groups, custom exceptions,
+variable-length loops with loop-carried state, and external APIs. A project
+AST snapshot over the request budget can still use module-local proofs.
 
 ## Build and test
 

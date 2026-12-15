@@ -8,6 +8,8 @@ inductive SequenceKind where
 inductive Kind where
   | int | bool | unit | sequence (kind : SequenceKind) | tuple (members : List Kind)
   | variadic (element : Kind)
+  | exception
+  | range
   deriving BEq, ToExpr
 
 inductive Arithmetic where
@@ -19,20 +21,21 @@ inductive Relation where
   deriving ToExpr
 
 inductive ExceptionKind where
-  | zeroDivision | index
+  | base | arithmetic | zeroDivision | lookup | index | key | assertion
+  | os | runtime | notImplemented | value | typeError
   deriving ToExpr
 
 def ExceptionKind.matches : ExceptionKind → ExceptionKind → Bool
-  | .zeroDivision, .zeroDivision | .index, .index => true
+  | _, .base
+  | .arithmetic, .arithmetic | .zeroDivision, .arithmetic | .zeroDivision, .zeroDivision
+  | .lookup, .lookup | .index, .lookup | .key, .lookup | .index, .index | .key, .key
+  | .assertion, .assertion | .os, .os | .runtime, .runtime | .notImplemented, .runtime
+  | .notImplemented, .notImplemented | .value, .value | .typeError, .typeError => true
   | _, _ => false
 
 inductive Failure where
   | raised (exception : ExceptionKind)
-  | console | assertion | loopLimit | fallthrough | invalidValue
-
-def Failure.matches : Failure → ExceptionKind → Bool
-  | .raised actual, expected => actual.matches expected
-  | _, _ => false
+  | console | loopLimit | fallthrough | invalidValue
 
 abbrev Eval := Except Failure
 
@@ -42,6 +45,7 @@ structure Inputs where
   tupleLength : Nat → Nat
   tupleInteger : Nat → Nat → Int
   tupleUnits : Nat → Nat → List Nat
+  assertionsEnabled : Bool
 
 -- A closed view of the original Python AST over exact runtime data types.
 inductive Term where
@@ -62,12 +66,17 @@ inductive Term where
   | subscript (tuple index : Term)
   | tupleElement (tuple : Term) (position : Nat)
   | length (tuple : Term)
+  | range (start stop step : Term)
+  | forEach (iterator : Term) (slot : Nat) (body : Term)
   | slot (index : Nat)
   | bind (index : Nat) (argument body : Term)
   | sequence (first next : Term)
-  | handle (exception : ExceptionKind) (body handler : Term)
+  | attempt (index : Nat) (action success handler : Term)
+  | exception (kind : ExceptionKind)
+  | raiseException (value : Term)
+  | handleException (index : Nat) (selectors : List ExceptionKind) (yes no : Term)
   | console
-  | assertionFailure
+  | assertionsEnabled
   | loopLimit
   | fallthrough
   deriving ToExpr
@@ -79,6 +88,8 @@ inductive Value where
   | immutableSequence (kind : SequenceKind) (units : List Nat)
   | tuple (values : List Value)
   | variadic (kind : Kind) (length : Nat) (integer : Nat → Int) (units : Nat → List Nat)
+  | range (start step : Int) (length : Nat)
+  | exception (kind : ExceptionKind)
 
 def Value.tupleElement (kind : Kind) (integer : Int) (units : List Nat) : Eval Value :=
   match kind with
@@ -113,6 +124,23 @@ def Value.concatenate : Value → Value → Eval Value
       .ok (.immutableSequence .bytes (first ++ second))
   | _, _ => .error .invalidValue
 
+def makeRange (start stop step : Int) : Eval Value :=
+  if step = 0 then .error (.raised .value)
+  else if step = 1 then .ok (.range start step (stop - start).toNat)
+  else
+    let distance := if step < 0 then start - stop else stop - start
+    let stride := if step < 0 then -step else step
+    .ok (.range start step ((distance + stride - 1) / stride).toNat)
+
+def Value.iterationCount : Value → Eval Nat
+  | .range _ _ count | .variadic _ count _ _ => .ok count
+  | _ => .error .invalidValue
+
+def Value.iterationElement : Value → Nat → Eval Value
+  | .range start step _, position => .ok (.int (start + Int.ofNat position * step))
+  | .variadic kind _ integer units, position => tupleElement kind (integer position) (units position)
+  | _, _ => .error .invalidValue
+
 -- Normalize negative Python indices before looking up a tuple element.
 def Value.atOffset : List Value → Int → Eval Value
   | [], _ => .error (.raised .index)
@@ -145,21 +173,22 @@ def Eval.completed : Eval α → Bool
   | .ok _ => true
   | .error _ => false
 
-def Eval.handle (exception : ExceptionKind) (handler : Eval α) : Eval α → Eval α
-  | .error failure => if failure.matches exception then handler else .error failure
-  | .ok value => .ok value
+def Eval.attempt (success : α → Eval β) (handler : ExceptionKind → Eval β) : Eval α → Eval β
+  | .ok value => success value
+  | .error (.raised exception) => handler exception
+  | .error failure => .error failure
 
 theorem bindOk (value : α) (next : α → Eval β) : (Except.ok value).bind next = next value := rfl
 
 theorem bindError (failure : Failure) (next : α → Eval β) :
     (Except.error failure).bind next = .error failure := rfl
 
-theorem handleOk (exception : ExceptionKind) (handler : Eval α) (value : α) :
-    Eval.handle exception handler (.ok value) = .ok value := rfl
+theorem attemptOk (success : α → Eval β) (handler : ExceptionKind → Eval β) (value : α) :
+    Eval.attempt success handler (.ok value) = success value := rfl
 
-theorem handleError (exception : ExceptionKind) (handler : Eval α) (failure : Failure) :
-    Eval.handle exception handler (.error failure) =
-      (if failure.matches exception then handler else .error failure) := rfl
+theorem attemptRaised (success : α → Eval β) (handler : ExceptionKind → Eval β)
+    (exception : ExceptionKind) :
+    Eval.attempt success handler (.error (.raised exception)) = handler exception := rfl
 
 theorem completedOk (value : α) : Eval.completed (.ok value) = true := rfl
 
@@ -177,11 +206,43 @@ theorem completedIf (condition : Prop) [Decidable condition] (yes no : Eval α) 
       (if condition then Eval.completed yes else Eval.completed no) := by
   by_cases holds : condition <;> simp [holds]
 
-theorem handleIf (condition : Prop) [Decidable condition] (yes no handler : Eval α)
-    (exception : ExceptionKind) :
-    Eval.handle exception handler (if condition then yes else no) =
-      (if condition then Eval.handle exception handler yes else Eval.handle exception handler no) := by
+theorem attemptIf (condition : Prop) [Decidable condition] (yes no : Eval α)
+    (success : α → Eval β) (handler : ExceptionKind → Eval β) :
+    Eval.attempt success handler (if condition then yes else no) =
+      (if condition then Eval.attempt success handler yes else Eval.attempt success handler no) := by
   by_cases holds : condition <;> simp [holds]
+
+def Eval.iterate (step : Nat → Eval Value) : Nat → Eval Value
+  | 0 => .ok .unit
+  | n + 1 => (iterate step n).bind fun _ => (step n).bind fun _ => .ok .unit
+
+theorem iterateOk (step : Nat → Eval Value) (count : Nat)
+    (every : ∀ index, index < count → (step index).completed = true) :
+    Eval.iterate step count = .ok .unit := by
+  induction count with
+  | zero => rfl
+  | succ count previous =>
+    have prefixOk := previous (fun index bound => every index (Nat.lt_trans bound (Nat.lt_succ_self count)))
+    have lastOk := every count (Nat.lt_succ_self count)
+    simp only [Eval.iterate, prefixOk, bindOk]
+    cases stepResult : step count with
+    | ok value => rfl
+    | error failure => simp [stepResult, Eval.completed] at lastOk
+
+theorem completedIterationBind (step : Nat → Eval Value) (count : Nat) (next : Value → Eval α)
+    (every : ∀ index, index < count → (step index).completed = true)
+    (done : (next .unit).completed = true) :
+    Eval.completed ((Eval.iterate step count).bind next) = true := by
+  rw [iterateOk step count every, bindOk]
+  exact done
+
+theorem completedIterationAttempt (step : Nat → Eval Value) (count : Nat)
+    (next : Value → Eval α) (handler : ExceptionKind → Eval α)
+    (every : ∀ index, index < count → (step index).completed = true)
+    (done : (next .unit).completed = true) :
+    (Eval.attempt next handler (Eval.iterate step count)).completed = true := by
+  rw [iterateOk step count every, attemptOk]
+  exact done
 
 def Arithmetic.eval (op : Arithmetic) (left right : Int) : Eval Value :=
   match op with
@@ -260,14 +321,37 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value) : Term → Eval Val
       ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
         Value.atPosition values position
   | .length value => (value.eval input locals).bind Value.length
+  | .range start stop step =>
+      ((start.eval input locals).bind Value.asInt).bind fun first =>
+        ((stop.eval input locals).bind Value.asInt).bind fun limit =>
+          ((step.eval input locals).bind Value.asInt).bind fun increment =>
+            makeRange first limit increment
+  | .forEach iterator elementSlot body =>
+      (iterator.eval input locals).bind fun iterable =>
+        iterable.iterationCount.bind fun count =>
+          Eval.iterate (fun index => (iterable.iterationElement index).bind fun item =>
+            body.eval input (extend locals elementSlot item)) count
   | .slot index => locals index
   | .bind index argument body =>
       (argument.eval input locals).bind fun value =>
         body.eval input (extend locals index value)
   | .sequence first next => (first.eval input locals).bind fun _ => next.eval input locals
-  | .handle exception body handler => Eval.handle exception (handler.eval input locals) (body.eval input locals)
+  | .attempt index action success handler =>
+      Eval.attempt (fun value => success.eval input (extend locals index value))
+        (fun kind => handler.eval input (extend locals index (.exception kind)))
+        (action.eval input locals)
+  | .exception kind => .ok (.exception kind)
+  | .raiseException term =>
+      (term.eval input locals).bind fun
+        | .exception kind => .error (.raised kind)
+        | _ => .error .invalidValue
+  | .handleException index selectors yes no =>
+      match locals index with
+      | .ok (.exception kind) =>
+          if selectors.any kind.matches then yes.eval input locals else no.eval input locals
+      | _ => .error .invalidValue
   | .console => .error .console
-  | .assertionFailure => .error .assertion
+  | .assertionsEnabled => .ok (.bool input.assertionsEnabled)
   | .loopLimit => .error .loopLimit
   | .fallthrough => .error .fallthrough
 
@@ -401,6 +485,7 @@ private def symbolicValue (kind : Kind) : StateM Nat Term :=
     let index ← get
     modify (· + 1)
     return .tupleParameter kind index
+  | .exception | .range => pure .fallthrough
   | .tuple members => do
     let terms ← members.mapM symbolicValue
     return terms.foldr Term.tupleCons .emptyTuple
@@ -427,6 +512,7 @@ private inductive Binding where
   | importedName (moduleName name : String)
   | importedModule (moduleName : String)
   | builtinLen
+  | builtinRange
   | other
 
 -- Direct calls require an unambiguous global binding and a module layout
@@ -493,6 +579,9 @@ private structure Context where
   nextSlot : Nat
   activeFunctions : List (String × String)
   builtinLen : Bool
+  builtinRange : Bool
+  builtinExceptions : Bool
+  currentException : Option Nat := none
 
 private def Context.bindLocal (context : Context) (name : String) (kind : Kind) : Context :=
   { context with
@@ -506,6 +595,40 @@ private structure Flow where
   next : Continuation
   onBreak : Option Continuation := none
   onContinue : Option Continuation := none
+  onReturn : Option (Context → Nat → Term → Except String Term) := none
+  onRaise : Option (Context → Nat → Nat → Except String Term) := none
+
+private def Flow.returnValue (flow : Flow) (context : Context) (fuel : Nat) (value : Term) :
+    Except String Term :=
+  match flow.onReturn with
+  | some resume => resume context fuel value
+  | none => pure value
+
+private def Flow.propagate (flow : Flow) (context : Context) (fuel slot : Nat) : Except String Term :=
+  match flow.onRaise with
+  | some resume => resume context fuel slot
+  | none => pure (.raiseException (.slot slot))
+
+private def Flow.bindAction (flow : Flow) (context : Context) (fuel : Nat)
+    (action success : Term) : Except String Term := do
+  let slot := context.nextSlot
+  let some resume := flow.onRaise | return .bind slot action success
+  match action with
+  | .integer _ | .boolean _ | .unit | .parameter _ | .sequenceParameter _ _
+  | .sequenceLiteral _ _ | .tupleParameter _ _ | .slot _ | .exception _ =>
+    return .bind slot action success
+  | _ =>
+    let recovery ← resume { context with nextSlot := slot + 1 } fuel slot
+    return .attempt slot action success recovery
+
+-- Leaving a handler deletes its bound name. Leaving a handler or an
+-- exceptional finalizer restores the enclosing active exception.
+private def Flow.afterContext (flow : Flow) (leave : Context → Context) : Flow :=
+  { next := fun context fuel => flow.next (leave context) fuel
+    onBreak := flow.onBreak.map fun resume context fuel => resume (leave context) fuel
+    onContinue := flow.onContinue.map fun resume context fuel => resume (leave context) fuel
+    onReturn := flow.onReturn.map fun resume context fuel value => resume (leave context) fuel value
+    onRaise := flow.onRaise.map fun resume context fuel slot => resume (leave context) fuel slot }
 
 private def functionExit (kind : Kind) : Flow :=
   { next := fun _ _ => pure (if kind == .unit then .unit else .fallthrough) }
@@ -525,6 +648,7 @@ private def resolveTarget (context : Context) (callee : Json) :
       | some binding => pure (none, name, binding)
       | none =>
         if name == "len" && context.builtinLen then pure (none, name, Binding.builtinLen)
+        else if name == "range" && context.builtinRange then pure (none, name, Binding.builtinRange)
         else throw "Unknown global call target"
     | "attribute" =>
       unless (← callee.getObjValAs? String "context") == "load" do
@@ -543,18 +667,62 @@ private def assignmentName (statement : Json) : Except String String := do
   else statement.getObjVal? "target"
   storedName target
 
-private def handlerException (context : Context) (handler : Json) : Except String ExceptionKind := do
-  unless (← kindOf handler) == "typed" do
-    throw "Expected an exception handler without a binding"
-  let name ← loadedName (← handler.getObjVal? "exception")
+private def exceptionClass (context : Context) (expression : Json) : Except String ExceptionKind := do
+  unless context.builtinExceptions do
+    throw "A registered external symbol can override a builtin exception"
+  let name ← loadedName expression
   if context.localNames.contains name then
     throw "Exception type is shadowed by a local binding"
   unless (← globalBinding context.items context.projectSources name).isNone do
     throw "Exception type is shadowed by a global binding"
   match name with
+  | "Exception" => pure .base
+  | "ArithmeticError" => pure .arithmetic
   | "ZeroDivisionError" => pure .zeroDivision
+  | "LookupError" => pure .lookup
   | "IndexError" => pure .index
+  | "KeyError" => pure .key
+  | "AssertionError" => pure .assertion
+  | "OSError" => pure .os
+  | "RuntimeError" => pure .runtime
+  | "NotImplementedError" => pure .notImplemented
+  | "ValueError" => pure .value
+  | "TypeError" => pure .typeError
   | _ => throw "Unsupported exception selector"
+
+private def exceptionSelectors (context : Context) (handler : Json) :
+    Except String (List ExceptionKind) := do
+  if (← kindOf handler) == "bare" then
+    return [.base]
+  let selector ← handler.getObjVal? "exception"
+  if (← kindOf selector) == "tuple" then
+    let elements ← selector.getObjValAs? (List Json) "elements"
+    elements.mapM (exceptionClass context)
+  else
+    return [← exceptionClass context selector]
+
+private def raisedValue (context : Context) (expression : Json) : Except String Term := do
+  if expression == .null then
+    let some slot := context.currentException | throw "No modeled active exception"
+    return .slot slot
+  match ← kindOf expression with
+  | "name" =>
+    let name ← loadedName expression
+    if let some (.exception, value) := context.symbols.lookup name then
+      return value
+    return .exception (← exceptionClass context expression)
+  | "call" =>
+    unless (← expression.getObjValAs? (List Json) "keywords").isEmpty do
+      throw "Exception keywords are unsupported"
+    match ← expression.getObjValAs? (List Json) "arguments" with
+    | [] => pure ()
+    | [message] =>
+      unless (← kindOf message) == "constant"
+          && (← kindOf (← message.getObjVal? "value")) == "str" do
+        throw "Expected a literal exception message"
+    | _ => throw "Unsupported exception arguments"
+    return .exception (← exceptionClass context (← expression.getObjVal? "callee"))
+  | _ => throw "Unsupported raised expression"
 
 -- Python decides which names are local for the entire function, even when
 -- the statement binding the name is unreachable.
@@ -570,16 +738,16 @@ private def localNames (fuel : Nat) (statements : List Json) : Except String (Li
       return loopTargets ++ (← localNames fuel (← statement.getObjValAs? (List Json) "body")) ++
         (← localNames fuel (← statement.getObjValAs? (List Json) "otherwise"))
     | "try" =>
-      let [body] ← statement.getObjValAs? (List Json) "body" | throw "Expected one try statement"
-      unless (← kindOf body) == "return" do
-        throw "Expected return inside try"
-      let [handler] ← statement.getObjValAs? (List Json) "handlers" | throw "Expected one handler"
-      unless (← kindOf handler) == "typed"
-          && (← statement.getObjValAs? (List Json) "otherwise").isEmpty
-          && (← statement.getObjValAs? (List Json) "finalizer").isEmpty do
-        throw "Unsupported exception handling scope"
-      localNames fuel (← handler.getObjValAs? (List Json) "body")
-    | "return" | "expression" | "assert" | "pass" | "break" | "continue" => return []
+      let handlers ← statement.getObjValAs? (List Json) "handlers"
+      let handlerNames ← handlers.mapM fun handler => do
+        let names ← localNames fuel (← handler.getObjValAs? (List Json) "body")
+        if (← kindOf handler) == "typed_binding" then
+          return (← handler.getObjValAs? String "binding") :: names
+        return names
+      return (← localNames fuel (← statement.getObjValAs? (List Json) "body")) ++
+        handlerNames.flatten ++ (← localNames fuel (← statement.getObjValAs? (List Json) "otherwise")) ++
+        (← localNames fuel (← statement.getObjValAs? (List Json) "finalizer"))
+    | "return" | "expression" | "assert" | "pass" | "break" | "continue" | "raise" => return []
     | _ => throw "Unsupported binding scope"
   return names.flatten
 
@@ -701,6 +869,14 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       match kind with
       | .tuple _ | .variadic _ | .sequence _ => return (.int, .length value)
       | _ => throw "Expected a tuple, string, or bytes argument to len"
+    if let .builtinRange := binding then
+      let integers ← values.mapM (expect .int)
+      let program ← match integers with
+        | [stop] => pure (Term.range (.integer 0) stop (.integer 1))
+        | [start, stop] => pure (Term.range start stop (.integer 1))
+        | [start, stop, step] => pure (Term.range start stop step)
+        | _ => throw "Expected one to three range arguments"
+      return (.range, program)
     let moduleName := importModule.getD context.moduleName
     let (items, definition) ← match importModule with
       | none => pure (context.items, some binding)
@@ -715,7 +891,7 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     unless values.length == formals.length do
       throw "Expected every argument explicitly"
     let arguments ← (values.zip formals).mapM fun (value, (_, kind)) => expect kind value
-    let firstSlot := context.activeFunctions.length * 64
+    let firstSlot := context.nextSlot + 16
     let symbols := formals.zipIdx.map fun ((parameter, kind), index) =>
       (parameter, (kind, Term.slot (firstSlot + index)))
     let body ← function.getObjValAs? (List Json) "body"
@@ -727,6 +903,7 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       localNames := formals.map Prod.fst ++ names
       nextSlot := firstSlot + 16
       activeFunctions := key :: context.activeFunctions
+      currentException := none
     }
     let kind ← annotation 8 (← function.getObjVal? "returns")
     let body ← decodeBlock callee kind fuel body (functionExit kind)
@@ -744,14 +921,23 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
   match statementKind with
   | "return" =>
     let value ← statement.getObjVal? "value"
-    if value == .null then expect kind (.unit, .unit)
-    else expect kind (← decodeTerm context 32 value)
+    let value ← if value == .null then expect kind (.unit, .unit)
+      else expect kind (← decodeTerm context 32 value)
+    if flow.onRaise.isNone && flow.onReturn.isNone then return value
+    let slot := context.nextSlot
+    let success ← flow.returnValue { context with nextSlot := slot + 1 } fuel (.slot slot)
+    flow.bindAction context fuel value success
   | "if" =>
-    let decodeArm := fun field => do
+    let decodeArm := fun context field => do
       let arm ← statement.getObjValAs? (List Json) field
       decodeBlock context kind fuel (arm ++ rest) flow
     let condition ← expect .bool (← decodeTerm context 32 (← statement.getObjVal? "condition"))
-    return .branch condition (← decodeArm "body") (← decodeArm "otherwise")
+    if flow.onRaise.isNone then
+      return .branch condition (← decodeArm context "body") (← decodeArm context "otherwise")
+    let slot := context.nextSlot
+    let branchContext := { context with nextSlot := slot + 1 }
+    let result := Term.branch (.slot slot) (← decodeArm branchContext "body") (← decodeArm branchContext "otherwise")
+    flow.bindAction context fuel condition result
   | "assign" | "annotated_assignment" | "augmented_assignment" =>
     let name ← assignmentName statement
     let value ← statement.getObjVal? "value"
@@ -769,24 +955,59 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
         binaryTerm operator left (valueKind, term)
       | _ => pure (valueKind, term)
     let body ← next (context.bindLocal name valueKind) fuel
-    return .bind context.nextSlot term body
+    flow.bindAction context fuel term body
   | "assert" =>
     let condition ← expect .bool (← decodeTerm context 32 (← statement.getObjVal? "condition"))
-    return .branch condition (← next context fuel) .assertionFailure
+    let failure := Term.raiseException (.exception .assertion)
+    let message ← statement.getObjVal? "message"
+    let failure ← if message == .null then pure failure
+      else do
+        let (_, message) ← decodeTerm context 32 message
+        pure (.sequence message failure)
+    let disabled ← next context fuel
+    let enabled ← if flow.onRaise.isNone then
+      pure (Term.branch condition disabled failure)
+    else do
+      let slot := context.nextSlot
+      let success ← next { context with nextSlot := slot + 1 } fuel
+      let failure ← flow.bindAction context fuel failure .fallthrough
+      flow.bindAction context fuel condition (.branch (.slot slot) success failure)
+    -- Optimized CPython skips the condition and message entirely.
+    return .branch .assertionsEnabled enabled disabled
   | "for" | "while" =>
     let body ← statement.getObjValAs? (List Json) "body"
     let otherwise ← statement.getObjValAs? (List Json) "otherwise"
     let exhausted := fun context fuel => decodeBlock context kind fuel (otherwise ++ rest) flow
     if statementKind == "for" then
-      let (.tuple members, value) ← decodeTerm context 32 (← statement.getObjVal? "iterable")
-        | throw "Expected a fixed tuple iterable"
+      let (iterableKind, value) ← decodeTerm context 32 (← statement.getObjVal? "iterable")
       let target ← storedName (← statement.getObjVal? "target")
       let iterator := context.nextSlot
       let loopContext := { context with nextSlot := iterator + 1 }
-      let program ← decodeFor loopContext kind fuel body iterator target members.zipIdx next exhausted
-      return .bind iterator value program
+      if let .tuple members := iterableKind then
+        let program ← decodeFor loopContext kind fuel body iterator target members.zipIdx flow next exhausted
+        return ← flow.bindAction context fuel value program
+      let elementKind ← match iterableKind with
+        | .variadic element => pure element
+        | .range => pure Kind.int
+        | _ => throw "Unsupported iterable value"
+      unless (← localNames 32 body).isEmpty do
+        throw "A variable-length loop may not assign locals in this proof fragment"
+      let elementSlot := loopContext.nextSlot
+      let endIteration : Continuation := fun _ _ => pure .unit
+      let iteration ← decodeBlock (loopContext.bindLocal target elementKind) kind fuel body
+        { next := endIteration
+          onContinue := some endIteration
+          onReturn := some fun _ _ _ => throw "Return from a variable-length loop is unsupported" }
+      -- The statement can leave the target bound to its final or failing item.
+      -- The continuation must not use the target until it is assigned again.
+      let afterLoop := { loopContext with
+        nextSlot := elementSlot + 1
+        symbols := loopContext.symbols.filter fun (name, _) => name != target }
+      let finished ← exhausted afterLoop fuel
+      let iterations ← flow.bindAction afterLoop fuel (.forEach (.slot iterator) elementSlot iteration) finished
+      return ← flow.bindAction context fuel value iterations
     let condition ← statement.getObjVal? "condition"
-    decodeWhile context kind fuel body condition 3 next exhausted
+    decodeWhile context kind fuel body condition 3 flow next exhausted
   | "break" =>
     let some resume := flow.onBreak | throw "Expected an enclosing loop"
     resume context fuel
@@ -794,12 +1015,37 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
     let some resume := flow.onContinue | throw "Expected an enclosing loop"
     resume context fuel
   | "try" =>
-    let [returned] ← statement.getObjValAs? (List Json) "body" | throw "Expected one try statement"
-    let [handler] ← statement.getObjValAs? (List Json) "handlers" | throw "Expected one handler"
-    let exception ← handlerException context handler
-    let body ← decodeBlock context kind fuel [returned] flow
-    let recovery ← decodeBlock context kind fuel ((← handler.getObjValAs? (List Json) "body") ++ rest) flow
-    return .handle exception body recovery
+    let body ← statement.getObjValAs? (List Json) "body"
+    let handlers ← statement.getObjValAs? (List Json) "handlers"
+    let otherwise ← statement.getObjValAs? (List Json) "otherwise"
+    let finalizer ← statement.getObjValAs? (List Json) "finalizer"
+    let exit := if finalizer.isEmpty then { flow with next } else
+      let finish := fun resume context fuel =>
+        decodeBlock context kind fuel finalizer { flow with next := resume }
+      { next := finish next
+        onBreak := flow.onBreak.map finish
+        onContinue := flow.onContinue.map finish
+        onReturn := some fun context fuel value =>
+          finish (fun state fuel => flow.returnValue state fuel value) context fuel
+        onRaise := some fun context fuel slot =>
+          let restore := fun state => { state with currentException := context.currentException }
+          let exceptionalExit :=
+            ({ flow with next := fun state fuel => flow.propagate state fuel slot }).afterContext restore
+          decodeBlock { context with currentException := some slot } kind fuel finalizer exceptionalExit }
+    let bodyFlow := {
+      exit with
+      next := fun state fuel => decodeBlock state kind fuel otherwise exit
+      onRaise := if handlers.isEmpty then exit.onRaise else
+        some fun state fuel slot => decodeHandlers state kind fuel handlers exit slot
+    }
+    decodeBlock context kind fuel body bodyFlow
+  | "raise" =>
+    unless (← statement.getObjVal? "cause") == .null do
+      throw "Explicit exception causes are unsupported"
+    let value ← raisedValue context (← statement.getObjVal? "exception")
+    let action := Term.raiseException value
+    if flow.onRaise.isNone then return action
+    flow.bindAction context fuel action .fallthrough
   | "expression" =>
     let value ← statement.getObjVal? "value"
     let isPrint := (kindOf value).toOption == some "call"
@@ -809,40 +1055,66 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
       -- if the program cannot reach the statement at all.
       return .console
     let (_, first) ← decodeTerm context 32 value
-    return .sequence first (← next context fuel)
+    if flow.onRaise.isNone then return .sequence first (← next context fuel)
+    flow.bindAction context fuel first (← next { context with nextSlot := context.nextSlot + 1 } fuel)
   | "pass" => next context fuel
   | _ => throw "Unsupported AST statement"
 
 private partial def decodeFor (context : Context) (kind : Kind) (fuel : Nat)
     (body : List Json) (iterator : Nat) (target : String) (remaining : List (Kind × Nat))
-    (onBreak exhausted : Continuation) : Except String Term := do
+    (flow : Flow) (onBreak exhausted : Continuation) : Except String Term := do
   let (element, offset) :: remaining := remaining | return ← exhausted context fuel
   let fuel + 1 := fuel | throw "AST loop is too large"
   let advance := fun context fuel =>
-    decodeFor context kind fuel body iterator target remaining onBreak exhausted
+    decodeFor context kind fuel body iterator target remaining flow onBreak exhausted
   let program ← decodeBlock (context.bindLocal target element) kind fuel body
-      { next := advance, onBreak := some onBreak, onContinue := some advance }
+      { flow with next := advance, onBreak := some onBreak, onContinue := some advance }
   let value := Term.tupleElement (.slot iterator) offset
   return .bind context.nextSlot value program
 
 -- When the bound is exhausted, evaluate the test once more. A proof can
 -- succeed only if every input has already exited or fails that final test.
 private partial def decodeWhile (context : Context) (kind : Kind) (fuel : Nat)
-    (body : List Json) (test : Json) (remaining : Nat)
-    (onBreak exhausted : Continuation) : Except String Term := do
+    (body : List Json) (testJson : Json) (remaining : Nat)
+    (flow : Flow) (onBreak exhausted : Continuation) : Except String Term := do
   let fuel + 1 := fuel | throw "AST loop is too large"
-  let condition ← expect .bool (← decodeTerm context 32 test)
-  let finished ← exhausted context fuel
-  let count + 1 := remaining | return .branch condition .loopLimit finished
-  let advance := fun context fuel => decodeWhile context kind fuel body test count onBreak exhausted
-  let iteration ← decodeBlock context kind fuel body
-      { next := advance, onBreak := some onBreak, onContinue := some advance }
-  return .branch condition iteration finished
+  let condition ← expect .bool (← decodeTerm context 32 testJson)
+  let build := fun branchContext test => do
+    let finished ← exhausted branchContext fuel
+    let count + 1 := remaining | return Term.branch test .loopLimit finished
+    let advance := fun context fuel => decodeWhile context kind fuel body testJson count flow onBreak exhausted
+    let iteration ← decodeBlock branchContext kind fuel body
+        { flow with next := advance, onBreak := some onBreak, onContinue := some advance }
+    return .branch test iteration finished
+  if flow.onRaise.isNone then return ← build context condition
+  let slot := context.nextSlot
+  flow.bindAction context fuel condition (← build { context with nextSlot := slot + 1 } (.slot slot))
+
+private partial def decodeHandlers (context : Context) (kind : Kind) (fuel : Nat)
+    (handlers : List Json) (exit : Flow) (slot : Nat) : Except String Term := do
+  let handler :: rest := handlers | return ← exit.propagate context fuel slot
+  let fuel + 1 := fuel | throw "Too many exception handlers"
+  let selectors ← exceptionSelectors context handler
+  let binding ← if (← kindOf handler) == "typed_binding" then
+    pure (some (← handler.getObjValAs? String "binding"))
+    else pure none
+  let handlerContext := { context with
+    currentException := some slot
+    symbols := match binding with
+      | some name => (name, (.exception, .slot slot)) :: context.symbols
+      | none => context.symbols }
+  let leave := fun state => { state with
+    currentException := context.currentException
+    symbols := state.symbols.filter fun (name, _) => some name != binding }
+  let recovery ← decodeBlock handlerContext kind fuel
+    (← handler.getObjValAs? (List Json) "body") (exit.afterContext leave)
+  if (← kindOf handler) == "bare" then return recovery
+  return .handleException slot selectors recovery (← decodeHandlers context kind fuel rest exit slot)
 end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 6 do
+  unless (← request.getObjValAs? Nat "version") == 7 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"
@@ -860,6 +1132,8 @@ private def decodeProgram (payload : String) : Except String Term := do
     return (parameter, (kind, ← symbolicValue kind))
   let (symbols, _) := build.run 0
   let builtinLen ← request.getObjValAs? Bool "builtin_len"
+  let builtinRange ← request.getObjValAs? Bool "builtin_range"
+  let builtinExceptions ← request.getObjValAs? Bool "builtin_exceptions"
   let body ← function.getObjValAs? (List Json) "body"
   let names ← localNames 32 body
   let context : Context := {
@@ -871,6 +1145,8 @@ private def decodeProgram (payload : String) : Except String Term := do
     nextSlot := 16
     activeFunctions := [(moduleName, name)]
     builtinLen := builtinLen
+    builtinRange := builtinRange
+    builtinExceptions := builtinExceptions
   }
   let kind ← annotation 8 (← function.getObjVal? "returns")
   decodeBlock context kind 32 body (functionExit kind)

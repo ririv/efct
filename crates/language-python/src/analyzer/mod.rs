@@ -477,7 +477,7 @@ impl AnalysisEnvironment<'_> {
                     function,
                     signature,
                     self.source_modules,
-                    !self.externals.contains_key("len"),
+                    self.externals,
                 ),
                 diagnostics,
                 loop_depth: 0,

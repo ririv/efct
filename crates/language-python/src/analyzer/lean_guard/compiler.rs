@@ -40,18 +40,28 @@ theorem efct_ast_total : EfctAst.Total efct_ast_program := by
   simp only [efct_ast_program, EfctAst.Term.eval, EfctAst.Arithmetic.eval, EfctAst.Relation.eval,
     EfctAst.bindIf, EfctAst.bindOk, EfctAst.bindError,
     EfctAst.completedIf, EfctAst.completedOk, EfctAst.completedError,
-    EfctAst.handleIf, EfctAst.handleOk, EfctAst.handleError,
+    EfctAst.attemptIf, EfctAst.attemptOk, EfctAst.attemptRaised,
     EfctAst.Value.asInt, EfctAst.Value.asBool,
-    EfctAst.Value.length, EfctAst.Value.concatenate,
+    EfctAst.Value.length, EfctAst.Value.concatenate, EfctAst.Value.iterationCount,
+    EfctAst.Value.iterationElement, EfctAst.makeRange,
     EfctAst.Relation.compareValues, EfctAst.Relation.ordered, EfctAst.compareUnits,
     EfctAst.Value.asTuple, EfctAst.Value.subscript, EfctAst.Value.atOffset, EfctAst.Value.atPosition,
     EfctAst.signedOffset, EfctAst.Value.tupleElement,
     EfctAst.extend, Int.reduceEq, Int.reduceLT, Int.reduceLE, Int.reduceAdd,
     List.length_cons, List.length_nil, List.length_append, List.cons_append, List.nil_append,
-    Int.natCast_add, Int.ofNat_zero, Nat.succ.injEq, Nat.succ_ne_zero, Nat.reduceLT,
-    if_true, if_false, EfctAst.Failure.matches, EfctAst.ExceptionKind.matches,
+    Int.natCast_add, Int.ofNat_zero, Int.toNat_natCast, Int.sub_zero, Int.mul_one, Int.zero_add,
+    Nat.succ.injEq, Nat.succ_ne_zero, Nat.reduceLT,
+    if_true, if_false, List.any_cons, List.any_nil, Bool.true_or, Bool.false_or,
+    EfctAst.ExceptionKind.matches,
     decide_eq_true_eq]
-  all_goals (repeat' first | (split <;> simp_all) | omega | (efct_squares; omega))
+  all_goals
+    repeat' first
+      | apply EfctAst.completedIterationBind <;> intros
+      | apply EfctAst.completedIterationAttempt <;> intros
+      | split <;> simp_all [EfctAst.completedOk, EfctAst.completedError]
+      | rfl
+      | omega
+      | efct_squares; omega
 ";
 
 #[cfg(unix)]
@@ -68,7 +78,7 @@ pub(super) fn check_ast(bin: &str, request: &Request, remaining: Duration) -> Op
         bin,
         request,
         &source,
-        remaining.min(Duration::from_secs(12)),
+        remaining.min(Duration::from_secs(20)),
     )
 }
 

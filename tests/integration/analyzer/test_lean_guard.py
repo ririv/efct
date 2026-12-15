@@ -452,13 +452,9 @@ else:
     assert result.returncode == 0, result.stderr
 
 
-def test_ast_extended_does_not_treat_external_len_as_builtin() -> None:
-    source = """from efct import pure
-
-@pure()
-def caller(values: tuple[int, int], i: int) -> int:
-    return values[i if i >= 0 and i < len(values) else 0]
-"""
+def diagnostics_with_external(
+    source: str, name: str, parameters: list[str], returns: str
+) -> list[dict[str, object]]:
     envelope = json.loads(encode_source(source.encode("utf-8"), "fixture.py"))
     language = {key: value for key, value in envelope["language"].items() if key != "root"}
     project = {
@@ -469,15 +465,29 @@ def caller(values: tuple[int, int], i: int) -> int:
         "policy": "default",
         "external_symbols": [
             {
-                "path": "len",
-                "parameters": ["tuple[int, int]"],
-                "returns": "int",
+                "path": name,
+                "parameters": parameters,
+                "returns": returns,
                 "effects": ["console"],
                 "trust": {"kind": "audited", "evidence": "fixture-binding"},
             }
         ],
     }
-    result = json.loads(_core.check_project(json.dumps(project).encode("utf-8")))
+    return json.loads(_core.check_project(json.dumps(project).encode("utf-8")))
+
+
+def test_ast_extended_does_not_treat_external_len_as_builtin() -> None:
+    result = diagnostics_with_external(
+        """from efct import pure
+
+@pure()
+def caller(values: tuple[int, int], i: int) -> int:
+    return values[i if i >= 0 and i < len(values) else 0]
+""",
+        "len",
+        ["tuple[int, int]"],
+        "int",
+    )
     assert any("undeclared effect console" in str(item["message"]) for item in result)
 
 
@@ -614,6 +624,244 @@ def test_ast_exception_handler_does_not_catch_other_exception_types() -> None:
         )
     )
     assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("recovery", [1, 0])
+def test_ast_try_retains_assignments_at_the_raising_statement(recovery: int) -> None:
+    result = diagnostics(
+        fixture(
+            "    divisor = y\n"
+            "    try:\n"
+            "        if y == 0:\n"
+            f"            divisor = {recovery}\n"
+            "        quotient = x // y\n"
+            "    except ArithmeticError:\n"
+            "        return x // divisor\n"
+            "    else:\n"
+            "        return quotient"
+        )
+    )
+    if LEAN_ENABLED and recovery == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("recovery", [1, 0])
+def test_ast_finalizer_runs_after_handlers_and_before_later_code(recovery: int) -> None:
+    result = diagnostics(
+        fixture(
+            "    divisor = y\n"
+            "    try:\n"
+            "        if y == 0:\n"
+            "            raise ValueError()\n"
+            "    except IndexError:\n"
+            "        divisor = 0\n"
+            "    except (ValueError, TypeError):\n"
+            "        divisor = 0\n"
+            "    finally:\n"
+            "        if divisor == 0:\n"
+            f"            divisor = {recovery}\n"
+            "    return x // divisor"
+        )
+    )
+    if LEAN_ENABLED and recovery == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("handler", ["except ZeroDivisionError:", "except Exception:"])
+def test_ast_try_handlers_do_not_catch_its_else_clause(handler: str) -> None:
+    result = diagnostics(
+        fixture(
+            f"    try:\n        pass\n    {handler}\n        return 0\n"
+            "    else:\n        return x // y"
+        )
+    )
+    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_finalizer_does_not_re_evaluate_return_expressions() -> None:
+    result = diagnostics(
+        fixture(
+            "    divisor = y\n"
+            "    try:\n"
+            "        return x // divisor\n"
+            "    finally:\n"
+            "        divisor = 1"
+        )
+    )
+    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("reraise", ["raise", "raise error"])
+def test_ast_reraises_the_active_exception_after_a_nested_handler(reraise: str) -> None:
+    result = diagnostics(
+        fixture(
+            "    try:\n"
+            "        try:\n"
+            "            if y == 0:\n"
+            "                raise ValueError('zero')\n"
+            "        except ValueError as error:\n"
+            "            try:\n"
+            "                raise IndexError()\n"
+            "            except LookupError:\n"
+            "                pass\n"
+            f"            {reraise}\n"
+            "    except ValueError:\n"
+            "        return x // (y + 1)\n"
+            "    return x"
+        )
+    )
+    if LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_finalizer_runs_on_loop_break_and_continue() -> None:
+    result = diagnostics(
+        fixture(
+            "    divisor = 0\n"
+            "    for value in (1, 2):\n"
+            "        try:\n"
+            "            if y == 0:\n"
+            "                break\n"
+            "            continue\n"
+            "        finally:\n"
+            "            divisor = value\n"
+            "    return x // divisor"
+        )
+    )
+    if LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+def test_ast_models_both_normal_and_optimized_assertions(guarded: bool) -> None:
+    divisor = "y if y != 0 else 1" if guarded else "y"
+    result = diagnostics(
+        fixture(
+            "    try:\n"
+            "        assert y != 0, 'zero'\n"
+            "    except AssertionError:\n"
+            "        return x // (y + 1)\n"
+            f"    return x // ({divisor})"
+        )
+    )
+    if LEAN_ENABLED and guarded:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_ast_checks_indexing_for_arbitrary_range_lengths(extra: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def check(values: tuple[int, ...]) -> None:
+    for index in range(len(values) + {extra}):
+        values[index]
+"""
+    )
+    if LEAN_ENABLED and extra == 0:
+        assert result == []
+    else:
+        assert any("IndexError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_ast_checks_each_element_of_a_variadic_tuple_loop(offset: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def check(values: tuple[int, ...]) -> None:
+    for value in values:
+        if value + ({offset}) <= value:
+            print("possible")
+"""
+    )
+    if LEAN_ENABLED and offset == 1:
+        assert result == []
+    else:
+        assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
+def test_ast_variable_length_loop_does_not_reuse_an_old_target_binding() -> None:
+    result = diagnostics(
+        fixture(
+            "    divisor = 1\n"
+            "    for divisor in range(y):\n"
+            "        pass\n"
+            "    return x // divisor"
+        )
+    )
+    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_does_not_model_an_external_range_as_the_builtin() -> None:
+    result = diagnostics_with_external(
+        """from efct import pure
+
+@pure()
+def check(n: int) -> None:
+    for value in range(n):
+        pass
+""",
+        "range",
+        ["int"],
+        "tuple[int, int]",
+    )
+    assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("optimization", [[], ["-O"]], ids=["normal", "optimized"])
+@pytest.mark.skipif(not LEAN_ENABLED, reason="requires the Lean-enabled extension")
+def test_ast_exception_finalizer_executes_in_both_python_modes(
+    tmp_path: Path, optimization: list[str]
+) -> None:
+    (tmp_path / "recovery.py").write_text(
+        fixture(
+            "    divisor = y\n"
+            "    try:\n"
+            "        assert y != 0\n"
+            "        return x // (divisor if divisor != 0 else 1)\n"
+            "    except AssertionError:\n"
+            "        return x // (y + 1)\n"
+            "    finally:\n"
+            "        divisor = 0"
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            *optimization,
+            "-c",
+            "from recovery import calculate\n"
+            "if (calculate(7, -3), calculate(7, 0)) != (-3, 7):\n"
+            "    raise RuntimeError('unexpected return through finally')\n",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_ast_finally_return_does_not_hide_console_effects() -> None:
+    result = diagnostics(
+        fixture("    try:\n        print(x)\n    finally:\n        return 0")
+    )
+    assert any("undeclared effect console" in str(item["message"]) for item in result)
 
 
 def test_ast_exception_handler_knows_tuple_index_was_out_of_bounds() -> None:
