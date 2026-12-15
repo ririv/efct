@@ -4,8 +4,8 @@ mod protocol;
 
 pub(super) use protocol::Predicate;
 use protocol::{
-    Arithmetic, Assumption, CheckedReply, Goal, Integer, Obligation, Outcome, Relation, Request,
-    VERSION,
+    Arithmetic, Assumption, AstObligation, CheckedReply, Goal, Integer, Obligation, Outcome,
+    Relation, Request, VERSION,
 };
 
 use std::cell::{Cell, RefCell};
@@ -13,18 +13,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use efct_protocol::{
-    BinaryOperator, BooleanOperator, ComparisonOperator, ConstantValue, UnaryOperator,
+    BinaryOperator, BooleanOperator, ComparisonOperator, ConstantValue, SourceSpan, UnaryOperator,
 };
 
-use crate::hir::{Expression, Function};
+use crate::EXPERIMENTAL_LEAN_BIN as LEAN_BIN;
+use crate::hir::{Expression, Function, Statement};
 use crate::types::Type;
 
 use super::FunctionSignature;
 use super::typing::{StaticBoolean, statements_bind_name};
 
-const LEAN_BIN: Option<&str> = option_env!("EFCT_EXPERIMENTAL_LEAN_BIN");
 const MAX_PROOFS: usize = 32;
 const MAX_MODULE_PROOF_TIME: Duration = Duration::from_secs(12);
+const MAX_AST_PROOFS: usize = 16;
+const MAX_MODULE_AST_TIME: Duration = Duration::from_secs(12);
 const MAX_ASSUMPTIONS: usize = 8;
 const MAX_TERM_DEPTH: usize = 12;
 const MAX_TERM_NODES: usize = 64;
@@ -33,6 +35,8 @@ const MAX_TERM_NODES: usize = 64;
 pub(super) struct ProofCache {
     outcomes: RefCell<BTreeMap<String, Option<CheckedReply>>>,
     elapsed: Cell<Duration>,
+    ast_outcomes: RefCell<BTreeMap<String, bool>>,
+    ast_elapsed: Cell<Duration>,
 }
 
 impl ProofCache {
@@ -55,6 +59,34 @@ impl ProofCache {
         cache.insert(request.sha256, reply);
         result
     }
+
+    fn check_ast(&self, ast: &str, span: SourceSpan) -> bool {
+        let Some(bin) = LEAN_BIN else {
+            return false;
+        };
+        let Some(request) = Request::new(&AstObligation {
+            version: VERSION,
+            function_span: span,
+            ast,
+        }) else {
+            return false;
+        };
+        let mut cache = self.ast_outcomes.borrow_mut();
+        if let Some(&result) = cache.get(&request.sha256) {
+            return result;
+        }
+        let elapsed = self.ast_elapsed.get();
+        if cache.len() >= MAX_AST_PROOFS || elapsed >= MAX_MODULE_AST_TIME {
+            return false;
+        }
+        let started = Instant::now();
+        let proved = compiler::check_ast(bin, &request, MAX_MODULE_AST_TIME - elapsed)
+            .is_some_and(|reply| reply.outcome == Outcome::ProvedTrue);
+        self.ast_elapsed
+            .set(elapsed.saturating_add(started.elapsed()));
+        cache.insert(request.sha256, proved);
+        proved
+    }
 }
 
 fn truth(reply: Option<&CheckedReply>) -> StaticBoolean {
@@ -70,6 +102,8 @@ pub(super) struct ProofContext<'a> {
     function: &'a Function,
     parameters: BTreeMap<&'a str, usize>,
     assumptions: Vec<Assumption>,
+    ast: Option<&'a str>,
+    ast_totality: Cell<Option<bool>>,
 }
 
 impl<'a> ProofContext<'a> {
@@ -93,11 +127,23 @@ impl<'a> ProofContext<'a> {
                 }
             }
         }
+        // This prefilter only avoids expensive queries for unsupported bodies.
+        // Lean checks the original AST, including types and both arms of each branch.
+        let ast = function.source_ast.as_deref().filter(|_| {
+            function.declaration.is_pure()
+                && signature.parameters.iter().all(|kind| *kind == Type::Int)
+                && matches!(signature.returns, Type::Int | Type::Bool)
+                && function.body.iter().all(|statement| {
+                    matches!(statement, Statement::Return { .. } | Statement::If { .. })
+                })
+        });
         Self {
             cache,
             function,
             parameters,
             assumptions: Vec::new(),
+            ast,
+            ast_totality: Cell::new(None),
         }
     }
 
@@ -209,6 +255,18 @@ impl<'a> ProofContext<'a> {
 
     pub(super) fn restore(&mut self, previous_len: usize) {
         self.assumptions.truncate(previous_len);
+    }
+
+    pub(super) fn ast_proves_totality(&self) -> bool {
+        let Some(ast) = self.ast else {
+            return false;
+        };
+        if let Some(total) = self.ast_totality.get() {
+            return total;
+        }
+        let total = self.cache.check_ast(ast, self.function.span);
+        self.ast_totality.set(Some(total));
+        total
     }
 
     pub(super) fn nonzero(&self, expression: &Expression) -> bool {

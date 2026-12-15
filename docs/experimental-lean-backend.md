@@ -47,6 +47,40 @@ def positive_scale(value: int, offset: int) -> int:
     return value // (offset * offset + 1)
 ```
 
+## Proofs from the CPython AST
+
+For supported pure functions, Efct sends the complete original module AST
+with the source span identifying the function. Lean checks the selected
+function's AST and constructs its own typed fragment. The first fragment
+covers functions with exact integer parameters, integer or Boolean returns,
+integer arithmetic and comparisons, short-circuit Boolean expressions,
+conditional expressions, and `if` blocks with returns.
+
+Lean checks that evaluating the modeled function body returns a value for
+every assignment of exact integer inputs. Its evaluator defines which sides
+of a branch execute, how floor division and modulo round for signed integers,
+and when a zero divisor makes evaluation fail. Rust uses a checked theorem
+from this path to discharge integer division and modulo exceptions. If the
+AST proof cannot finish, the existing HIR obligations and ordinary verifier
+are available as fallbacks.
+
+```python
+@pure()
+def exceeds(x: int, y: int) -> bool:
+    return y > 2 and x // (y - 2) > 100
+
+@pure()
+def quotient(x: int, y: int) -> int:
+    return x // (y if y != 0 else 1)
+```
+
+The request is bound to the source AST, function span, and pinned Lean
+revision. The CPython frontend, the correspondence between the Lean
+evaluator and CPython, and runtime exact-type contracts are part of the
+trust boundary. The AST path verifies the selected function's modeled body.
+The Rust analyzer continues checking declarations, dependencies, and effects
+outside this fragment.
+
 ## Build and test
 
 Install Lean 4.31.0 from its official release and verify the archive before
@@ -70,7 +104,7 @@ running the same tests. `EFCT_TEST_LEAN` only sets the tests' expectations.
 
 ## Proof checking and trust
 
-The versioned JSON request carries the source SHA-256, the function and
+The versioned JSON request for HIR obligations carries the source SHA-256, the function and
 expression spans, parameter slots, scoped hypotheses, and the typed goal.
 Lean decodes the request and builds the two universally quantified
 propositions for proving or refuting the goal. Its kernel checks the proof.

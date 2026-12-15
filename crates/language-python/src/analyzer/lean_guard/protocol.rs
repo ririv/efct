@@ -113,13 +113,20 @@ pub(super) enum Relation {
     GreaterEqual,
 }
 
+#[derive(Serialize)]
+pub(super) struct AstObligation<'a> {
+    pub version: u8,
+    pub function_span: SourceSpan,
+    pub ast: &'a str,
+}
+
 pub(super) struct Request {
     pub payload: String,
     pub sha256: String,
 }
 
 impl Request {
-    pub(super) fn new(obligation: &Obligation<'_>) -> Option<Self> {
+    pub(super) fn new(obligation: &impl Serialize) -> Option<Self> {
         let payload = serde_json::to_string(obligation).ok()?;
         let sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
         Some(Self { payload, sha256 })
