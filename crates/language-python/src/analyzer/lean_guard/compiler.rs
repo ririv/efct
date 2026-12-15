@@ -39,7 +39,8 @@ theorem efct_ast_total : EfctAst.Total efct_ast_program := by
   intro input
   simp only [efct_ast_program, EfctAst.Term.eval, EfctAst.Arithmetic.eval, EfctAst.Relation.eval,
     EfctAst.bindIf, EfctAst.isSomeIf, EfctAst.Value.asInt, EfctAst.Value.asBool,
-    EfctAst.Value.asTuple, EfctAst.Value.subscript, EfctAst.Value.atOffset, EfctAst.extend,
+    EfctAst.Value.asTuple, EfctAst.Value.subscript, EfctAst.Value.atOffset, EfctAst.Value.atPosition,
+    EfctAst.extend, Int.reduceEq, Int.reduceLT, Int.reduceLE, Int.reduceAdd,
     List.length_cons, List.length_nil, Int.ofNat_zero, Nat.succ.injEq, Nat.succ_ne_zero,
     if_true, if_false, Option.bind_some, Option.bind_none, Option.isSome_some, Option.isSome_none,
     decide_eq_true_eq]

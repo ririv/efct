@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(super) const VERSION: u8 = 1;
-pub(super) const AST_VERSION: u8 = 2;
+pub(super) const AST_VERSION: u8 = 3;
 const LEAN_REVISION: &str = "68218e876d2a38b1985b8590fff244a83c321783";
 
 #[derive(Serialize)]
@@ -118,7 +118,9 @@ pub(super) enum Relation {
 pub(super) struct AstObligation<'a> {
     pub version: u8,
     pub function_span: SourceSpan,
-    pub ast: &'a str,
+    pub module: &'a str,
+    pub ast: Option<&'a str>,
+    pub project_sources: Option<&'a std::collections::BTreeMap<&'a str, &'a str>>,
     pub builtin_len: bool,
 }
 

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use efct_protocol::{
-    BinaryOperator, BooleanOperator, ComparisonOperator, ConstantValue, SourceSpan, UnaryOperator,
+    BinaryOperator, BooleanOperator, ComparisonOperator, ConstantValue, UnaryOperator,
 };
 
 use crate::EXPERIMENTAL_LEAN_BIN as LEAN_BIN;
@@ -60,16 +60,11 @@ impl ProofCache {
         result
     }
 
-    fn check_ast(&self, ast: &str, span: SourceSpan, builtin_len: bool) -> bool {
+    fn check_ast(&self, obligation: &AstObligation<'_>) -> bool {
         let Some(bin) = LEAN_BIN else {
             return false;
         };
-        let Some(request) = Request::new(&AstObligation {
-            version: AST_VERSION,
-            function_span: span,
-            ast,
-            builtin_len,
-        }) else {
+        let Some(request) = Request::new(obligation) else {
             return false;
         };
         let mut cache = self.ast_outcomes.borrow_mut();
@@ -104,6 +99,7 @@ pub(super) struct ProofContext<'a> {
     parameters: BTreeMap<&'a str, usize>,
     assumptions: Vec<Assumption>,
     ast: Option<&'a str>,
+    source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
     ast_totality: Cell<Option<bool>>,
     builtin_len: bool,
 }
@@ -113,6 +109,7 @@ impl<'a> ProofContext<'a> {
         cache: &'a ProofCache,
         function: &'a Function,
         signature: &FunctionSignature,
+        source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
         builtin_len: bool,
     ) -> Self {
         let mut parameters = BTreeMap::new();
@@ -141,6 +138,12 @@ impl<'a> ProofContext<'a> {
                         statement,
                         Statement::Return { .. }
                             | Statement::If { .. }
+                            | Statement::Assign { .. }
+                            | Statement::AnnotatedAssignment { .. }
+                            | Statement::AugmentedAssignment { .. }
+                            | Statement::Assert { .. }
+                            | Statement::For { .. }
+                            | Statement::While { .. }
                             | Statement::Expression { .. }
                             | Statement::Pass(_)
                     )
@@ -152,6 +155,7 @@ impl<'a> ProofContext<'a> {
             parameters,
             assumptions: Vec::new(),
             ast,
+            source_modules,
             ast_totality: Cell::new(None),
             builtin_len,
         }
@@ -231,6 +235,9 @@ impl<'a> ProofContext<'a> {
         if self.assumptions.is_empty() && predicate.goal.varies_for_unconstrained_parameters() {
             return StaticBoolean::Unknown;
         }
+        if self.ast_proves_totality() {
+            return StaticBoolean::Unknown;
+        }
         let mut symbols = BTreeSet::new();
         predicate.goal.symbols(&mut symbols);
         for assumption in &self.assumptions {
@@ -274,9 +281,22 @@ impl<'a> ProofContext<'a> {
         if let Some(total) = self.ast_totality.get() {
             return total;
         }
-        let total = self
-            .cache
-            .check_ast(ast, self.function.span, self.builtin_len);
+        let module = self
+            .function
+            .name
+            .rsplit_once('.')
+            .map_or("__single__", |(module, _)| module);
+        let total = self.cache.check_ast(&AstObligation {
+            version: AST_VERSION,
+            function_span: self.function.span,
+            module,
+            ast: (!self
+                .source_modules
+                .is_some_and(|sources| sources.get(module) == Some(&ast)))
+            .then_some(ast),
+            project_sources: self.source_modules,
+            builtin_len: self.builtin_len,
+        });
         self.ast_totality.set(Some(total));
         total
     }
@@ -363,7 +383,7 @@ impl<'a> ProofContext<'a> {
 
 fn ast_value_type(kind: &Type) -> bool {
     match kind {
-        Type::Int | Type::Bool => true,
+        Type::Int | Type::Bool | Type::None => true,
         Type::TupleFixed(elements) => elements.iter().all(ast_value_type),
         _ => false,
     }

@@ -12,7 +12,7 @@ namespace EfctAst
 open Lean Meta Elab
 
 inductive Kind where
-  | int | bool | tuple (members : List Kind)
+  | int | bool | unit | tuple (members : List Kind)
   deriving BEq
 
 inductive Arithmetic where
@@ -27,6 +27,7 @@ inductive Relation where
 inductive Term where
   | integer (value : Int)
   | boolean (value : Bool)
+  | unit
   | parameter (slot : Nat)
   | negate (operand : Term)
   | arithmetic (operator : Arithmetic) (left right : Term)
@@ -35,16 +36,21 @@ inductive Term where
   | emptyTuple
   | tupleCons (head tail : Term)
   | subscript (tuple index : Term)
+  | tupleElement (tuple : Term) (position : Nat)
   | length (tuple : Term)
   | slot (index : Nat)
   | bind (index : Nat) (argument body : Term)
   | sequence (first next : Term)
   | console
+  | assertionFailure
+  | loopLimit
+  | fallthrough
   deriving ToExpr
 
 inductive Value where
   | int (value : Int)
   | bool (value : Bool)
+  | unit
   | tuple (values : List Value)
 
 def Value.asInt : Value → Option Int
@@ -66,6 +72,11 @@ def Value.atOffset : List Value → Int → Option Value
 
 def Value.subscript (values : List Value) (index : Int) : Option Value :=
   atOffset values (if index < 0 then index + Int.ofNat values.length else index)
+
+def Value.atPosition : List Value → Nat → Option Value
+  | [], _ => none
+  | first :: _, 0 => some first
+  | _ :: rest, index + 1 => atPosition rest index
 
 def extend (locals : Nat → Option Value) (index : Nat) (value : Value) : Nat → Option Value :=
   fun slot => if slot = index then some value else locals slot
@@ -105,6 +116,7 @@ def Relation.eval (relation : Relation) (left right : Int) : Bool :=
 def Term.eval (input : Nat → Int) (locals : Nat → Option Value) : Term → Option Value
   | .integer value => some (.int value)
   | .boolean value => some (.bool value)
+  | .unit => some .unit
   | .parameter index => some (.int (input index))
   | .negate operand => ((operand.eval input locals).bind Value.asInt).bind fun value =>
       some (.int (-value))
@@ -128,6 +140,9 @@ def Term.eval (input : Nat → Int) (locals : Nat → Option Value) : Term → O
       ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
         ((index.eval input locals).bind Value.asInt).bind fun offset =>
           Value.subscript values offset
+  | .tupleElement tuple position =>
+      ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
+        Value.atPosition values position
   | .length tuple =>
       ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
         some (.int (Int.ofNat values.length))
@@ -137,6 +152,9 @@ def Term.eval (input : Nat → Int) (locals : Nat → Option Value) : Term → O
         body.eval input (extend locals index value)
   | .sequence first next => (first.eval input locals).bind fun _ => next.eval input locals
   | .console => none
+  | .assertionFailure => none
+  | .loopLimit => none
+  | .fallthrough => none
 
 def Total (program : Term) : Prop :=
   ∀ input : Nat → Int, (program.eval input (fun _ => none)).isSome = true
@@ -178,6 +196,11 @@ private def loadedName (json : Json) : Except String String := do
     throw "Expected a name read"
   json.getObjValAs? String "identifier"
 
+private def storedName (json : Json) : Except String String := do
+  unless (← kindOf json) == "name" && (← json.getObjValAs? String "context") == "store" do
+    throw "Expected a local name assignment"
+  json.getObjValAs? String "identifier"
+
 private def annotation (fuel : Nat) (json : Json) : Except String Kind := do
   let fuel + 1 := fuel | throw "AST annotation is too deep"
   match ← kindOf json with
@@ -186,6 +209,10 @@ private def annotation (fuel : Nat) (json : Json) : Except String Kind := do
     | "int" => pure .int
     | "bool" => pure .bool
     | _ => throw "Unsupported type annotation"
+  | "constant" =>
+    unless (← kindOf (← json.getObjVal? "value")) == "none" do
+      throw "Unsupported literal type annotation"
+    return .unit
   | "subscript" =>
     unless (← loadedName (← json.getObjVal? "value")) == "tuple"
         && (← json.getObjValAs? String "context") == "load" do
@@ -223,42 +250,172 @@ private def symbolicValue (kind : Kind) : StateM Nat Term :=
     modify (· + 1)
     let value := Term.parameter index
     return if kind == .int then value else .compare .notEqual value (.integer 0)
+  | .unit => pure .unit
   | .tuple members => do
     let terms ← members.mapM symbolicValue
     return terms.foldr Term.tupleCons .emptyTuple
 
--- Direct calls require a module layout with no executable rebinding of
--- local definitions. Runtime dependency identity is also checked by Efct.
-private def stableName (items : List Json) (name : String) : Except String Unit := do
+private def moduleItems (source : String) : Except String (List Json) := do
+  let ast ← Json.parse source
+  unless (← ast.getObjValAs? Nat "protocol_version") == 1 do
+    throw "Unknown Python AST protocol"
+  let language ← ast.getObjVal? "language"
+  unless (← kindOf language) == "python"
+      && (← language.getObjValAs? String "implementation") == "cpython" do
+    throw "Expected CPython AST"
+  let #[3, minor, _] ← language.getObjValAs? (Array Nat) "version"
+    | throw "Unexpected CPython version"
+  unless minor == 13 || minor == 14 do
+    throw "Unsupported CPython version"
+  let root ← language.getObjVal? "root"
+  unless (← kindOf root) == "module" do
+    throw "Expected a module AST"
+  root.getObjValAs? (List Json) "items"
+
+private inductive Binding where
+  | function (definition : Json)
+  | importedName (moduleName name : String)
+  | importedModule (moduleName : String)
+  | builtinLen
+  | other
+
+-- Direct calls require an unambiguous global binding and a module layout
+-- with no executable rebinding. Efct also checks runtime dependency identity.
+private def globalBinding (items : List Json) (sources : Json) (name : String) :
+    Except String (Option Binding) := do
+  let mut bindings := []
   for item in items do
     match ← kindOf item with
-    | "function" => pure ()
+    | "function" =>
+      if (← item.getObjValAs? String "name") == name then
+        bindings := Binding.function item :: bindings
     | "import" | "import_from" =>
-      let kind ← kindOf item
-      if kind == "import_from" then
-        unless (← item.getObjValAs? Nat "level") == 0
-            && ["efct", "__future__", "typing"].contains (← item.getObjValAs? String "module") do
-          throw "Unsupported import in callable AST module"
+      let fromImport := (← kindOf item) == "import_from"
+      if fromImport then
+        unless (← item.getObjValAs? Nat "level") == 0 do
+          throw "Relative imports are unsupported"
       for imported in ← item.getObjValAs? (List Json) "names" do
         let importedName ← imported.getObjValAs? String "name"
         let alias ← imported.getObjValAs? (Option String) "alias"
-        if kind == "import" && !["efct", "typing"].contains importedName then
+        let moduleName ← if fromImport then item.getObjValAs? String "module" else pure importedName
+        unless ["efct", "__future__", "typing"].contains moduleName
+            || (sources.getObjVal? moduleName).isOk do
           throw "Unsupported import in callable AST module"
-        if importedName == "*" || alias.getD importedName == name then
-          throw "Function name can be shadowed by an import"
+        if importedName == "*" then
+          throw "Star imports are unsupported"
+        let defaultBinding := if fromImport then importedName else
+          (importedName.splitOn ".").headD importedName
+        if alias.getD defaultBinding == name then
+          let binding := if fromImport then Binding.importedName moduleName importedName
+            else if alias.isSome || defaultBinding == moduleName then Binding.importedModule moduleName
+            else Binding.other
+          bindings := binding :: bindings
     | "statement" =>
       let statement ← item.getObjVal? "statement"
-      let value ← statement.getObjVal? "value"
-      unless (← kindOf statement) == "expression" && (← kindOf value) == "constant"
-          && (← kindOf (← value.getObjVal? "value")) == "str" do
-        throw "Unsupported module statement in callable AST module"
+      match ← kindOf statement with
+      | "expression" =>
+        let value ← statement.getObjVal? "value"
+        unless (← kindOf value) == "constant" && (← kindOf (← value.getObjVal? "value")) == "str" do
+          throw "Unsupported module expression"
+      | "assign" =>
+        let #[target] ← statement.getObjValAs? (Array Json) "targets"
+          | throw "Unsupported module assignment"
+        -- The Efct frontend validates this reserved module contract.
+        unless (← storedName target) == "_efct" do
+          throw "Unsupported module assignment"
+        if name == "_efct" then
+          bindings := Binding.other :: bindings
+      | "pass" => pure ()
+      | _ => throw "Unsupported module statement in callable AST module"
+    | "type_ignore" => pure ()
     | _ => throw "Unsupported module item in callable AST module"
+  match bindings with
+  | [] => pure none
+  | [binding] => pure (some binding)
+  | _ => throw "Ambiguous global binding"
 
 private structure Context where
+  moduleName : String
   items : List Json
+  projectSources : Json
   symbols : Symbols
-  activeFunctions : List String
+  localNames : List String
+  nextSlot : Nat
+  activeFunctions : List (String × String)
   builtinLen : Bool
+
+private def Context.bindLocal (context : Context) (name : String) (kind : Kind) : Context :=
+  { context with
+    symbols := (name, (kind, .slot context.nextSlot)) :: context.symbols
+    nextSlot := context.nextSlot + 1
+  }
+
+private abbrev Continuation := Context → Nat → Except String Term
+
+private structure Flow where
+  next : Continuation
+  onBreak : Option Continuation := none
+  onContinue : Option Continuation := none
+
+private def functionExit (kind : Kind) : Flow :=
+  { next := fun _ _ => pure (if kind == .unit then .unit else .fallthrough) }
+
+private def resolveTarget (context : Context) (callee : Json) :
+    Except String (Option String × String × Binding) := do
+  let lookup := fun name => do
+    if context.localNames.contains name then
+      throw "Calls through local values are unsupported"
+    globalBinding context.items context.projectSources name
+  let (moduleName, name, binding) ←
+    match ← kindOf callee with
+    | "name" =>
+      let name ← loadedName callee
+      match ← lookup name with
+      | some (.importedName moduleName name) => pure (some moduleName, name, Binding.other)
+      | some binding => pure (none, name, binding)
+      | none =>
+        if name == "len" && context.builtinLen then pure (none, name, Binding.builtinLen)
+        else throw "Unknown global call target"
+    | "attribute" =>
+      unless (← callee.getObjValAs? String "context") == "load" do
+        throw "Expected an attribute read"
+      let root ← loadedName (← callee.getObjVal? "value")
+      let some (.importedModule moduleName) ← lookup root | throw "Expected a direct module import"
+      pure (some moduleName, ← callee.getObjValAs? String "name", Binding.other)
+    | _ => throw "Unsupported call target"
+  return (moduleName, name, binding)
+
+private def assignmentName (statement : Json) : Except String String := do
+  let target ← if (← kindOf statement) == "assign" then do
+    let #[target] ← statement.getObjValAs? (Array Json) "targets"
+      | throw "Expected one local assignment target"
+    pure target
+  else statement.getObjVal? "target"
+  storedName target
+
+-- Python decides which names are local for the entire function, even when
+-- the statement binding the name is unreachable.
+private def localNames (fuel : Nat) (statements : List Json) : Except String (List String) := do
+  let fuel + 1 := fuel | throw "AST scope is too deep"
+  let names ← statements.mapM fun statement => do
+    match ← kindOf statement with
+    | "assign" | "annotated_assignment" | "augmented_assignment" => return [← assignmentName statement]
+    | "if" | "for" | "while" =>
+      let loopTargets ← if (← kindOf statement) == "for" then
+        pure [← storedName (← statement.getObjVal? "target")]
+      else pure []
+      return loopTargets ++ (← localNames fuel (← statement.getObjValAs? (List Json) "body")) ++
+        (← localNames fuel (← statement.getObjValAs? (List Json) "otherwise"))
+    | "return" | "expression" | "assert" | "pass" | "break" | "continue" => return []
+    | _ => throw "Unsupported binding scope"
+  return names.flatten
+
+private def compareChain (left : Term) (slot : Nat) : List (Relation × Term) → Term
+  | [] => .boolean true
+  | [(relation, right)] => .compare relation left right
+  | (relation, right) :: rest => .bind slot right
+      (.branch (.compare relation left (.slot slot)) (compareChain (.slot slot) (slot + 1) rest)
+        (.boolean false))
 
 private def constantIndex : Term → Option Int
   | .integer value => some value
@@ -291,6 +448,7 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
         | throw "Invalid integer literal"
       return (.int, .integer value)
     | "bool" => return (.bool, .boolean (← literal.getObjValAs? Bool "value"))
+    | "none" => return (.unit, .unit)
     | _ => throw "Unsupported constant"
   | "name" =>
     let some value := context.symbols.lookup (← loadedName json)
@@ -321,12 +479,15 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let operator ← decodeArithmetic (← json.getObjValAs? String "operator")
     return (.int, .arithmetic operator (← expect .int (← child "left")) (← expect .int (← child "right")))
   | "compare" =>
-    let #[operator] ← json.getObjValAs? (Array String) "operators"
-      | throw "Expected a single comparison"
-    let #[right] ← json.getObjValAs? (Array Json) "comparators"
-      | throw "Expected one comparison operand"
-    return (.bool, .compare (← decodeRelation operator) (← expect .int (← child "left"))
-      (← expect .int (← decodeTerm context fuel right)))
+    let operators ← json.getObjValAs? (List String) "operators"
+    let operands ← json.getObjValAs? (List Json) "comparators"
+    unless operators.length == operands.length && !operators.isEmpty && operators.length <= 16 do
+      throw "Unsupported comparison chain"
+    let left ← expect .int (← child "left")
+    let rest ← (operators.zip operands).mapM fun (operator, right) => do
+      return (← decodeRelation operator, ← expect .int (← decodeTerm context fuel right))
+    let slot := context.nextSlot
+    return (.bool, .bind slot left (compareChain (.slot slot) (slot + 1) rest))
   | "boolean" =>
     let operator ← json.getObjValAs? String "operator"
     unless operator == "and" || operator == "or" do
@@ -341,58 +502,108 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let (kind, yes) ← child "then_value"
     return (kind, .branch condition yes (← expect kind (← child "else_value")))
   | "call" =>
-    let name ← loadedName (← json.getObjVal? "callee")
+    let (importModule, name, binding) ← resolveTarget context (← json.getObjVal? "callee")
     unless (← json.getObjValAs? (Array Json) "keywords").isEmpty do
       throw "Keyword arguments are unsupported"
-    if (context.symbols.lookup name).isSome then
-      throw "Callable parameters are unsupported"
     let args ← json.getObjValAs? (List Json) "arguments"
     unless args.length <= 16 do
       throw "Too many call arguments"
     let values ← args.mapM (decodeTerm context fuel)
-    let functions := context.items.filter fun item =>
-      (kindOf item).toOption == some "function" && (item.getObjValAs? String "name").toOption == some name
-    stableName context.items name
-    if name == "len" && functions.isEmpty && context.builtinLen then
+    if let .builtinLen := binding then
       let [(.tuple _, tuple)] := values | throw "Expected len of a fixed tuple"
       return (.int, .length tuple)
-    let [function] := functions | throw "Expected a unique same-module call target"
-    if context.activeFunctions.contains name || context.activeFunctions.length >= 5 then
+    let moduleName := importModule.getD context.moduleName
+    let (items, definition) ← match importModule with
+      | none => pure (context.items, some binding)
+      | some moduleName => do
+        let items ← moduleItems (← context.projectSources.getObjValAs? String moduleName)
+        pure (items, ← globalBinding items context.projectSources name)
+    let some (.function function) := definition | throw "Expected a unique project function"
+    let key := (moduleName, name)
+    if context.activeFunctions.contains key || context.activeFunctions.length >= 5 then
       throw "Recursive or deeply nested call"
     let formals ← parameters function
     unless values.length == formals.length do
       throw "Expected every argument explicitly"
     let arguments ← (values.zip formals).mapM fun (value, (_, kind)) => expect kind value
-    let firstSlot := context.activeFunctions.length * 16
+    let firstSlot := context.activeFunctions.length * 64
     let symbols := formals.zipIdx.map fun ((parameter, kind), index) =>
       (parameter, (kind, Term.slot (firstSlot + index)))
-    let callee := { context with symbols := symbols, activeFunctions := name :: context.activeFunctions }
+    let body ← function.getObjValAs? (List Json) "body"
+    let names ← localNames 32 body
+    let callee := { context with
+      moduleName := moduleName
+      items := items
+      symbols := symbols
+      localNames := formals.map Prod.fst ++ names
+      nextSlot := firstSlot + 16
+      activeFunctions := key :: context.activeFunctions
+    }
     let kind ← annotation 8 (← function.getObjVal? "returns")
-    let some body ← decodeBlock callee kind fuel (← function.getObjValAs? (List Json) "body") none
-      | throw "Callee can fall through without returning"
+    let body ← decodeBlock callee kind fuel body (functionExit kind)
     let program := arguments.zipIdx.foldr (fun (arg, index) body =>
       Term.bind (firstSlot + index) arg body) body
     return (kind, program)
   | _ => throw "Unsupported AST expression"
 
 private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
-    (statements : List Json) (otherwise : Option Term) : Except String (Option Term) := do
+    (statements : List Json) (flow : Flow) : Except String Term := do
+  let statement :: rest := statements | return ← flow.next context fuel
   let fuel + 1 := fuel | throw "AST block is too deep"
-  let statement :: rest := statements | return otherwise
-  match ← kindOf statement with
+  let next := fun context fuel => decodeBlock context kind fuel rest flow
+  let statementKind ← kindOf statement
+  match statementKind with
   | "return" =>
-    unless rest.isEmpty do
-      throw "Unsupported statements after return"
-    return some (← expect kind (← decodeTerm context 32 (← statement.getObjVal? "value")))
+    let value ← statement.getObjVal? "value"
+    if value == .null then expect kind (.unit, .unit)
+    else expect kind (← decodeTerm context 32 value)
   | "if" =>
-    let tail ← decodeBlock context kind fuel rest otherwise
     let decodeArm := fun field => do
-      let some program ← decodeBlock context kind fuel
-          (← statement.getObjValAs? (List Json) field) tail
-        | throw "Branch can fall through without returning"
-      return program
+      let arm ← statement.getObjValAs? (List Json) field
+      decodeBlock context kind fuel (arm ++ rest) flow
     let condition ← expect .bool (← decodeTerm context 32 (← statement.getObjVal? "condition"))
-    return some (.branch condition (← decodeArm "body") (← decodeArm "otherwise"))
+    return .branch condition (← decodeArm "body") (← decodeArm "otherwise")
+  | "assign" | "annotated_assignment" | "augmented_assignment" =>
+    let name ← assignmentName statement
+    let value ← statement.getObjVal? "value"
+    if statementKind == "annotated_assignment" && value == .null then
+      -- A declaration without a value leaves the existing local unchanged.
+      return ← next context fuel
+    let (valueKind, term) ← decodeTerm context 32 value
+    let (valueKind, term) ← match statementKind with
+      | "annotated_assignment" => do
+        let declared ← annotation 8 (← statement.getObjVal? "annotation")
+        pure (declared, ← expect declared (valueKind, term))
+      | "augmented_assignment" => do
+        let some left := context.symbols.lookup name | throw "Unbound augmented assignment target"
+        let operator ← decodeArithmetic (← statement.getObjValAs? String "operator")
+        pure (Kind.int, Term.arithmetic operator (← expect .int left) (← expect .int (valueKind, term)))
+      | _ => pure (valueKind, term)
+    let body ← next (context.bindLocal name valueKind) fuel
+    return .bind context.nextSlot term body
+  | "assert" =>
+    let condition ← expect .bool (← decodeTerm context 32 (← statement.getObjVal? "condition"))
+    return .branch condition (← next context fuel) .assertionFailure
+  | "for" | "while" =>
+    let body ← statement.getObjValAs? (List Json) "body"
+    let otherwise ← statement.getObjValAs? (List Json) "otherwise"
+    let exhausted := fun context fuel => decodeBlock context kind fuel (otherwise ++ rest) flow
+    if statementKind == "for" then
+      let (.tuple members, value) ← decodeTerm context 32 (← statement.getObjVal? "iterable")
+        | throw "Expected a fixed tuple iterable"
+      let target ← storedName (← statement.getObjVal? "target")
+      let iterator := context.nextSlot
+      let loopContext := { context with nextSlot := iterator + 1 }
+      let program ← decodeFor loopContext kind fuel body iterator target members.zipIdx next exhausted
+      return .bind iterator value program
+    let condition ← statement.getObjVal? "condition"
+    decodeWhile context kind fuel body condition 3 next exhausted
+  | "break" =>
+    let some resume := flow.onBreak | throw "Expected an enclosing loop"
+    resume context fuel
+  | "continue" =>
+    let some resume := flow.onContinue | throw "Expected an enclosing loop"
+    resume context fuel
   | "expression" =>
     let value ← statement.getObjVal? "value"
     let isPrint := (kindOf value).toOption == some "call"
@@ -400,35 +611,50 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
     if isPrint then
       -- Even evaluation of a print argument is outside this branch's proof
       -- if the program cannot reach the statement at all.
-      return some .console
+      return .console
     let (_, first) ← decodeTerm context 32 value
-    let some next ← decodeBlock context kind fuel rest otherwise
-      | throw "Function can fall through without returning"
-    return some (.sequence first next)
-  | "pass" => decodeBlock context kind fuel rest otherwise
+    return .sequence first (← next context fuel)
+  | "pass" => next context fuel
   | _ => throw "Unsupported AST statement"
+
+private partial def decodeFor (context : Context) (kind : Kind) (fuel : Nat)
+    (body : List Json) (iterator : Nat) (target : String) (remaining : List (Kind × Nat))
+    (onBreak exhausted : Continuation) : Except String Term := do
+  let (element, offset) :: remaining := remaining | return ← exhausted context fuel
+  let fuel + 1 := fuel | throw "AST loop is too large"
+  let advance := fun context fuel =>
+    decodeFor context kind fuel body iterator target remaining onBreak exhausted
+  let program ← decodeBlock (context.bindLocal target element) kind fuel body
+      { next := advance, onBreak := some onBreak, onContinue := some advance }
+  let value := Term.tupleElement (.slot iterator) offset
+  return .bind context.nextSlot value program
+
+-- When the bound is exhausted, evaluate the test once more. A proof can
+-- succeed only if every input has already exited or fails that final test.
+private partial def decodeWhile (context : Context) (kind : Kind) (fuel : Nat)
+    (body : List Json) (test : Json) (remaining : Nat)
+    (onBreak exhausted : Continuation) : Except String Term := do
+  let fuel + 1 := fuel | throw "AST loop is too large"
+  let condition ← expect .bool (← decodeTerm context 32 test)
+  let finished ← exhausted context fuel
+  let count + 1 := remaining | return .branch condition .loopLimit finished
+  let advance := fun context fuel => decodeWhile context kind fuel body test count onBreak exhausted
+  let iteration ← decodeBlock context kind fuel body
+      { next := advance, onBreak := some onBreak, onContinue := some advance }
+  return .branch condition iteration finished
 end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 2 do
+  unless (← request.getObjValAs? Nat "version") == 3 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
-  let ast ← Json.parse (← request.getObjValAs? String "ast")
-  unless (← ast.getObjValAs? Nat "protocol_version") == 1 do
-    throw "Unknown Python AST protocol"
-  let language ← ast.getObjVal? "language"
-  unless (← kindOf language) == "python"
-      && (← language.getObjValAs? String "implementation") == "cpython" do
-    throw "Expected CPython AST"
-  let #[3, minor, _] ← language.getObjValAs? (Array Nat) "version"
-    | throw "Unexpected CPython version"
-  unless minor == 13 || minor == 14 do
-    throw "Unsupported CPython version"
-  let root ← language.getObjVal? "root"
-  unless (← kindOf root) == "module" do
-    throw "Expected a module AST"
-  let items ← root.getObjValAs? (List Json) "items"
+  let moduleName ← request.getObjValAs? String "module"
+  let projectSources ← request.getObjVal? "project_sources"
+  let ast ← match ← request.getObjValAs? (Option String) "ast" with
+    | some ast => pure ast
+    | none => projectSources.getObjValAs? String moduleName
+  let items ← moduleItems ast
   let functions := items.filter fun item =>
     (kindOf item).toOption == some "function" && (item.getObjVal? "span").toOption == some span
   let [function] := functions | throw "Expected a unique source function"
@@ -438,16 +664,20 @@ private def decodeProgram (payload : String) : Except String Term := do
     return (parameter, (kind, ← symbolicValue kind))
   let (symbols, _) := build.run 0
   let builtinLen ← request.getObjValAs? Bool "builtin_len"
+  let body ← function.getObjValAs? (List Json) "body"
+  let names ← localNames 32 body
   let context : Context := {
+    moduleName := moduleName
     items := items
+    projectSources := projectSources
     symbols := symbols
-    activeFunctions := [name]
+    localNames := formals.map Prod.fst ++ names
+    nextSlot := 16
+    activeFunctions := [(moduleName, name)]
     builtinLen := builtinLen
   }
   let kind ← annotation 8 (← function.getObjVal? "returns")
-  let some body ← decodeBlock context kind 32 (← function.getObjValAs? (List Json) "body") none
-    | throw "Function can fall through without returning"
-  return body
+  decodeBlock context kind 32 body (functionExit kind)
 
 private def programExpr (payload : String) : MetaM Expr :=
   match decodeProgram payload with

@@ -104,6 +104,11 @@ def calculate(x: int, y: int) -> int:
             "undeclared effect console",
             id="nonnegative-square",
         ),
+        pytest.param(
+            "    assert x + 1 > x\n    return x",
+            "AssertionError",
+            id="true-assertion",
+        ),
     ],
 )
 def test_proofs_refine_the_same_sources_only_when_enabled(body: str, diagnostic: str) -> None:
@@ -125,7 +130,7 @@ def test_proofs_refine_the_same_sources_only_when_enabled(body: str, diagnostic:
         ("    if y != 0:\n        pass\n    return x // y", "ZeroDivisionError"),
         ("    if y <= 2:\n        return (x, 5)[y]\n    return 0", "IndexError"),
         ('    z: int\n    if z + 1 <= z:\n        print("possible")\n    return x', "undeclared effect console"),
-        ("    assert x + 1 > x\n    return x", "AssertionError"),
+        ("    assert x + 1 > y\n    return x", "AssertionError"),
         pytest.param(
             '    if x < y and y >= x:\n        print("reachable")\n    return x',
             "undeclared effect console",
@@ -491,3 +496,143 @@ def caller(x: int) -> int:
         item["function"] == "caller" and "undeclared partial behavior diverge" in str(item["message"])
         for item in diagnostics(source)
     )
+
+
+@pytest.mark.parametrize("zero", [1, 0])
+def test_ast_branch_bindings_and_augmented_assignment(zero: int) -> None:
+    result = diagnostics(
+        fixture(
+            "    divisor: int\n"
+            "    if y == 0:\n"
+            f"        divisor = {zero - 1}\n"
+            "    else:\n"
+            "        divisor = y - 1\n"
+            "    divisor += 1\n"
+            "    return x // divisor"
+        )
+    )
+    if LEAN_ENABLED and zero:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("limit", ["<", "<="])
+def test_ast_comparison_chain_observes_assigned_index(limit: str) -> None:
+    result = diagnostics(
+        fixture(
+            "    index = y + 1\n"
+            f"    if -2 <= index {limit} 2:\n"
+            "        return (x, 7)[index]\n"
+            "    return 0"
+        )
+    )
+    if LEAN_ENABLED and limit == "<":
+        assert result == []
+    else:
+        assert any("IndexError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("first_value", [1, 0])
+def test_ast_fixed_tuple_for_loop_preserves_break_and_else(first_value: int) -> None:
+    result = diagnostics(
+        fixture(
+            "    divisor = y\n"
+            f"    for value in ({first_value}, 3):\n"
+            "        if value == 3:\n"
+            "            continue\n"
+            "        if divisor == 0:\n"
+            "            divisor = value\n"
+            "            break\n"
+            "    else:\n"
+            "        divisor = 2\n"
+            "    return x // divisor"
+        )
+    )
+    if LEAN_ENABLED and first_value:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("step", [1, 0])
+def test_ast_bounded_while_proves_exit_for_all_inputs(step: int) -> None:
+    result = diagnostics(
+        fixture(
+            "    offset = 0\n"
+            "    while offset < 2:\n"
+            f"        offset += {step}\n"
+            "    return x + offset"
+        )
+    )
+    if LEAN_ENABLED and step:
+        assert result == []
+    else:
+        assert any("diverge" in str(item["message"]) for item in result)
+
+
+def test_ast_function_with_implicit_none_proves_unreachable_console() -> None:
+    result = diagnostics(
+        """from efct import pure
+
+@pure()
+def check(y: int) -> None:
+    limit = y + 1
+    if limit <= y:
+        print("unreachable")
+"""
+    )
+    if LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("alias", ["from arithmetic import divide as quotient", "import arithmetic as lib"])
+@pytest.mark.parametrize("safe", [True, False])
+def test_ast_specializes_imported_project_calls(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], alias: str, safe: bool
+) -> None:
+    (tmp_path / "arithmetic.py").write_text(
+        """import efct
+
+_efct = efct.pure()
+
+@efct.pure(efct.partial.Raise(ZeroDivisionError))
+def divide(x: int, y: int) -> int:
+    return x // y
+""",
+        encoding="utf-8",
+    )
+    callee = "quotient" if alias.startswith("from") else "lib.divide"
+    op = "!=" if safe else "=="
+    (tmp_path / "caller.py").write_text(
+        f"""import efct
+{alias}
+
+_efct = efct.pure()
+
+@efct.pure()
+def calculate(x: int, y: int) -> int:
+    return {callee}(x, y if y {op} 0 else 1)
+""",
+        encoding="utf-8",
+    )
+    assert main(["check", str(tmp_path)]) == (0 if LEAN_ENABLED and safe else 1)
+    report = capsys.readouterr().out
+    if LEAN_ENABLED and safe:
+        runner = tmp_path / "runner.py"
+        runner.write_text(
+            """import efct
+from caller import calculate
+
+_efct = efct.effects("console", "raise:builtins.OSError", "raise:builtins.ValueError")
+
+print(calculate(7, -3), calculate(7, 0))
+""",
+            encoding="utf-8",
+        )
+        assert main(["run", str(runner)]) == 0
+        assert capsys.readouterr().out == "-3 7\n"
+    else:
+        assert "ZeroDivisionError" in report
