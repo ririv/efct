@@ -388,7 +388,7 @@ impl<'a> ProofContext<'a> {
 
 fn ast_value_type(kind: &Type) -> bool {
     match kind {
-        Type::Int | Type::Bool | Type::None => true,
+        Type::Int | Type::Bool | Type::None | Type::Str | Type::Bytes => true,
         Type::TupleFixed(elements) => elements.iter().all(ast_value_type),
         _ => false,
     }

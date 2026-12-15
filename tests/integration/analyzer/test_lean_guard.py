@@ -659,6 +659,46 @@ def test_ast_exception_handler_executes_verified_python(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(("kind", "suffix", "size"), [("str", '"界"', 1), ("bytes", r'b"\x00\xff"', 2)])
+@pytest.mark.parametrize("safe", [True, False])
+def test_ast_immutable_sequences_use_cpython_lengths(
+    kind: str, suffix: str, size: int, safe: bool
+) -> None:
+    adjustment = 0 if safe else size
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(data: {kind}, numerator: int) -> int:
+    before = len(data)
+    data += {suffix}
+    return numerator // (len(data) - before - {adjustment})
+"""
+    )
+    if LEAN_ENABLED and safe:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize(("kind", "left", "right"), [("str", '"界"', '"😀"'), ("bytes", r'b"\x00"', r'b"\xff"')])
+def test_ast_immutable_sequences_compare_prefixes(kind: str, left: str, right: str) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(data: {kind}) -> {kind}:
+    if {left} + data >= {right} + data:
+        print("unreachable")
+    return data
+"""
+    )
+    if LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
 @pytest.mark.parametrize("alias", ["from arithmetic import divide as quotient", "import arithmetic as lib"])
 @pytest.mark.parametrize("safe", [True, False])
 def test_ast_specializes_imported_project_calls(

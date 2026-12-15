@@ -11,8 +11,12 @@ set_option maxHeartbeats 100000
 namespace EfctAst
 open Lean Meta Elab
 
+inductive SequenceKind where
+  | text | bytes
+  deriving BEq, ToExpr
+
 inductive Kind where
-  | int | bool | unit | tuple (members : List Kind)
+  | int | bool | unit | sequence (kind : SequenceKind) | tuple (members : List Kind)
   deriving BEq
 
 inductive Arithmetic where
@@ -41,12 +45,19 @@ def Failure.matches : Failure → ExceptionKind → Bool
 
 abbrev Eval := Except Failure
 
--- A closed view of the original Python AST. Parameter slots denote exact Int values.
+structure Inputs where
+  integer : Nat → Int
+  units : Nat → List Nat
+
+-- A closed view of the original Python AST over exact runtime data types.
 inductive Term where
   | integer (value : Int)
   | boolean (value : Bool)
   | unit
   | parameter (slot : Nat)
+  | sequenceParameter (kind : SequenceKind) (slot : Nat)
+  | sequenceLiteral (kind : SequenceKind) (units : List Nat)
+  | concatenate (left right : Term)
   | negate (operand : Term)
   | arithmetic (operator : Arithmetic) (left right : Term)
   | compare (relation : Relation) (left right : Term)
@@ -70,6 +81,7 @@ inductive Value where
   | int (value : Int)
   | bool (value : Bool)
   | unit
+  | immutableSequence (kind : SequenceKind) (units : List Nat)
   | tuple (values : List Value)
 
 def Value.asInt : Value → Eval Int
@@ -83,6 +95,18 @@ def Value.asBool : Value → Eval Bool
 def Value.asTuple : Value → Eval (List Value)
   | .tuple values => .ok values
   | _ => .error .invalidValue
+
+def Value.length : Value → Eval Value
+  | .tuple values => .ok (.int (Int.ofNat values.length))
+  | .immutableSequence _ units => .ok (.int (Int.ofNat units.length))
+  | _ => .error .invalidValue
+
+def Value.concatenate : Value → Value → Eval Value
+  | .immutableSequence .text first, .immutableSequence .text second =>
+      .ok (.immutableSequence .text (first ++ second))
+  | .immutableSequence .bytes first, .immutableSequence .bytes second =>
+      .ok (.immutableSequence .bytes (first ++ second))
+  | _, _ => .error .invalidValue
 
 -- Normalize negative Python indices before looking up a tuple element.
 def Value.atOffset : List Value → Int → Eval Value
@@ -161,13 +185,39 @@ def Relation.eval (relation : Relation) (left right : Int) : Bool :=
   | .greater => decide (left > right)
   | .greaterEqual => decide (left ≥ right)
 
+def compareUnits : List Nat → List Nat → Ordering
+  | [], [] => .eq
+  | [], _ :: _ => .lt
+  | _ :: _, [] => .gt
+  | left :: rest, right :: tail =>
+      if left < right then .lt else if right < left then .gt else compareUnits rest tail
+
+def Relation.ordered (relation : Relation) (ordering : Ordering) : Bool :=
+  match relation, ordering with
+  | .equal, .eq | .notEqual, .lt | .notEqual, .gt
+  | .less, .lt | .lessEqual, .lt | .lessEqual, .eq
+  | .greater, .gt | .greaterEqual, .gt | .greaterEqual, .eq => true
+  | _, _ => false
+
+def Relation.compareValues (relation : Relation) : Value → Value → Eval Value
+  | .int left, .int right => .ok (.bool (relation.eval left right))
+  | .immutableSequence .text left, .immutableSequence .text right
+  | .immutableSequence .bytes left, .immutableSequence .bytes right =>
+      .ok (.bool (relation.ordered (compareUnits left right)))
+  | _, _ => .error .invalidValue
+
 -- A successful evaluation returns normally without a modeled external effect.
 -- Reaching a console operation deliberately stops the pure-normal evaluation.
-def Term.eval (input : Nat → Int) (locals : Nat → Eval Value) : Term → Eval Value
+def Term.eval (input : Inputs) (locals : Nat → Eval Value) : Term → Eval Value
   | .integer value => .ok (.int value)
   | .boolean value => .ok (.bool value)
   | .unit => .ok .unit
-  | .parameter index => .ok (.int (input index))
+  | .parameter index => .ok (.int (input.integer index))
+  | .sequenceParameter kind index => .ok (.immutableSequence kind (input.units index))
+  | .sequenceLiteral kind units => .ok (.immutableSequence kind units)
+  | .concatenate left right =>
+      (left.eval input locals).bind fun lhs =>
+        (right.eval input locals).bind (Value.concatenate lhs)
   | .negate operand => ((operand.eval input locals).bind Value.asInt).bind fun value =>
       .ok (.int (-value))
   | .arithmetic operator left right =>
@@ -175,9 +225,8 @@ def Term.eval (input : Nat → Int) (locals : Nat → Eval Value) : Term → Eva
         ((right.eval input locals).bind Value.asInt).bind fun rhs =>
           operator.eval lhs rhs
   | .compare relation left right =>
-      ((left.eval input locals).bind Value.asInt).bind fun lhs =>
-        ((right.eval input locals).bind Value.asInt).bind fun rhs =>
-          .ok (.bool (relation.eval lhs rhs))
+      (left.eval input locals).bind fun lhs =>
+        (right.eval input locals).bind (relation.compareValues lhs)
   | .branch condition yes no =>
       ((condition.eval input locals).bind Value.asBool).bind fun truth =>
         if truth then yes.eval input locals else no.eval input locals
@@ -193,9 +242,7 @@ def Term.eval (input : Nat → Int) (locals : Nat → Eval Value) : Term → Eva
   | .tupleElement tuple position =>
       ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
         Value.atPosition values position
-  | .length tuple =>
-      ((tuple.eval input locals).bind Value.asTuple).bind fun values =>
-        .ok (.int (Int.ofNat values.length))
+  | .length value => (value.eval input locals).bind Value.length
   | .slot index => locals index
   | .bind index argument body =>
       (argument.eval input locals).bind fun value =>
@@ -208,7 +255,7 @@ def Term.eval (input : Nat → Int) (locals : Nat → Eval Value) : Term → Eva
   | .fallthrough => .error .fallthrough
 
 def Total (program : Term) : Prop :=
-  ∀ input : Nat → Int, (program.eval input (fun _ => .error .invalidValue)).completed = true
+  ∀ input : Inputs, (program.eval input (fun _ => .error .invalidValue)).completed = true
 
 private def decodeArithmetic : String → Except String Arithmetic
   | "add" => pure .add
@@ -232,6 +279,13 @@ private abbrev Symbols := List (String × (Kind × Term))
 private def expect (expected : Kind) (value : Kind × Term) : Except String Term :=
   if value.1 == expected then pure value.2 else throw "Unexpected expression type"
 
+private def binaryTerm (operator : Arithmetic) (left right : Kind × Term) :
+    Except String (Kind × Term) := do
+  if let .sequence kind := left.1 then
+    let .add := operator | throw "Expected sequence concatenation"
+    return (.sequence kind, .concatenate left.2 (← expect (.sequence kind) right))
+  return (.int, .arithmetic operator (← expect .int left) (← expect .int right))
+
 private def booleanChain (isAnd : Bool) : List Term → Term
   | [] => .boolean isAnd
   | [last] => last
@@ -252,6 +306,18 @@ private def storedName (json : Json) : Except String String := do
     throw "Expected a local name assignment"
   json.getObjValAs? String "identifier"
 
+private def hexDigit (digit : Char) : Except String Nat :=
+  if '0' ≤ digit && digit ≤ '9' then pure (digit.toNat - '0'.toNat)
+  else if 'a' ≤ digit && digit ≤ 'f' then pure (digit.toNat - 'a'.toNat + 10)
+  else throw "Invalid hex digit in bytes literal"
+
+private def octets : List Char → Except String (List Nat)
+  | [] => pure []
+  | high :: low :: rest => do
+      let value := (← hexDigit high) * 16 + (← hexDigit low)
+      return value :: (← octets rest)
+  | [_] => throw "Incomplete byte in bytes literal"
+
 private def annotation (fuel : Nat) (json : Json) : Except String Kind := do
   let fuel + 1 := fuel | throw "AST annotation is too deep"
   match ← kindOf json with
@@ -259,6 +325,8 @@ private def annotation (fuel : Nat) (json : Json) : Except String Kind := do
     match ← loadedName json with
     | "int" => pure .int
     | "bool" => pure .bool
+    | "str" => pure (.sequence .text)
+    | "bytes" => pure (.sequence .bytes)
     | _ => throw "Unsupported type annotation"
   | "constant" =>
     unless (← kindOf (← json.getObjVal? "value")) == "none" do
@@ -302,6 +370,10 @@ private def symbolicValue (kind : Kind) : StateM Nat Term :=
     let value := Term.parameter index
     return if kind == .int then value else .compare .notEqual value (.integer 0)
   | .unit => pure .unit
+  | .sequence kind => do
+    let index ← get
+    modify (· + 1)
+    return .sequenceParameter kind index
   | .tuple members => do
     let terms ← members.mapM symbolicValue
     return terms.foldr Term.tupleCons .emptyTuple
@@ -523,6 +595,14 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       return (.int, .integer value)
     | "bool" => return (.bool, .boolean (← literal.getObjValAs? Bool "value"))
     | "none" => return (.unit, .unit)
+    | "str" =>
+      let literal ← literal.getObjValAs? String "value"
+      unless literal.utf8ByteSize <= 1024 do throw "String literal is too large"
+      return (.sequence .text, .sequenceLiteral .text (literal.toList.map Char.toNat))
+    | "bytes" =>
+      let literal ← literal.getObjValAs? String "value"
+      unless literal.utf8ByteSize <= 2048 do throw "Bytes literal is too large"
+      return (.sequence .bytes, .sequenceLiteral .bytes (← octets literal.toList))
     | _ => throw "Unsupported constant"
   | "name" =>
     let some value := context.symbols.lookup (← loadedName json)
@@ -551,15 +631,18 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     | _ => throw "Unsupported unary operator"
   | "binary" =>
     let operator ← decodeArithmetic (← json.getObjValAs? String "operator")
-    return (.int, .arithmetic operator (← expect .int (← child "left")) (← expect .int (← child "right")))
+    binaryTerm operator (← child "left") (← child "right")
   | "compare" =>
     let operators ← json.getObjValAs? (List String) "operators"
     let operands ← json.getObjValAs? (List Json) "comparators"
     unless operators.length == operands.length && !operators.isEmpty && operators.length <= 16 do
       throw "Unsupported comparison chain"
-    let left ← expect .int (← child "left")
+    let (kind, left) ← child "left"
+    match kind with
+    | .int | .sequence _ => pure ()
+    | _ => throw "Unsupported comparison operand type"
     let rest ← (operators.zip operands).mapM fun (operator, right) => do
-      return (← decodeRelation operator, ← expect .int (← decodeTerm context fuel right))
+      return (← decodeRelation operator, ← expect kind (← decodeTerm context fuel right))
     let slot := context.nextSlot
     return (.bool, .bind slot left (compareChain (.slot slot) (slot + 1) rest))
   | "boolean" =>
@@ -584,8 +667,10 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       throw "Too many call arguments"
     let values ← args.mapM (decodeTerm context fuel)
     if let .builtinLen := binding then
-      let [(.tuple _, tuple)] := values | throw "Expected len of a fixed tuple"
-      return (.int, .length tuple)
+      let [(kind, value)] := values | throw "Expected one argument to len"
+      match kind with
+      | .tuple _ | .sequence _ => return (.int, .length value)
+      | _ => throw "Expected a fixed tuple, string, or bytes argument to len"
     let moduleName := importModule.getD context.moduleName
     let (items, definition) ← match importModule with
       | none => pure (context.items, some binding)
@@ -651,7 +736,7 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
       | "augmented_assignment" => do
         let some left := context.symbols.lookup name | throw "Unbound augmented assignment target"
         let operator ← decodeArithmetic (← statement.getObjValAs? String "operator")
-        pure (Kind.int, Term.arithmetic operator (← expect .int left) (← expect .int (valueKind, term)))
+        binaryTerm operator left (valueKind, term)
       | _ => pure (valueKind, term)
     let body ← next (context.bindLocal name valueKind) fuel
     return .bind context.nextSlot term body
@@ -727,7 +812,7 @@ end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 4 do
+  unless (← request.getObjValAs? Nat "version") == 5 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"

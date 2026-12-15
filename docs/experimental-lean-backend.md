@@ -56,8 +56,11 @@ calls and absolute project imports from those ASTs, including both `from
 module import function as alias` and `import module as alias`. Calls require
 unambiguous bindings, explicit positional arguments, and nonrecursive targets.
 
-The evaluator covers exact integers, Booleans, `None`, fixed tuples,
-short-circuit expressions and chained integer comparisons. It tracks local
+The evaluator covers exact integers, Booleans, `None`, strings, bytes, and
+fixed tuples. It supports short-circuit expressions and chained comparisons
+of integers, strings, and bytes. String operations use Unicode code points,
+and byte operations use byte values. Concatenation and the builtin `len`
+are modeled for both. The evaluator tracks local
 assignments through branches and checks assertions. It supports `for` over
 fixed tuples and proves `while` loops that exit after at most three iterations
 for every input. The proof checks `break`, `continue`, and the loop `else`
@@ -97,7 +100,7 @@ def safe_divide(x: int, divisor: int) -> int:
 
 The request is bound to the source ASTs, module name, function span, and
 pinned Lean revision. Efct also checks whether external symbol definitions override the
-builtin `len` before authorizing its tuple-length model. The CPython frontend,
+builtin `len` before authorizing its length model. The CPython frontend,
 the correspondence between the Lean evaluator and CPython, and runtime
 exact-type and dependency contracts are part of the trust boundary. Existing
 HIR obligations and ordinary analysis handle constructs outside the AST
