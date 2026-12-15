@@ -12,7 +12,7 @@ use crate::external::{ExternalDefinition, TrustLevel};
 use crate::types::Type;
 
 pub(super) const VERSION: u8 = 1;
-pub(super) const AST_VERSION: u8 = 13;
+pub(super) const AST_VERSION: u8 = 14;
 const LEAN_REVISION: &str = "68218e876d2a38b1985b8590fff244a83c321783";
 
 #[derive(Serialize)]

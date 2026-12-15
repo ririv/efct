@@ -14,8 +14,8 @@ inductive Kind where
   | result (success failure : Kind)
   | map (key item : Kind)
   | frozenSet (element : Kind)
-  | intCallable (arity : Nat)
-  | effectIntCallable (arity : Nat)
+  | pureCallable (parameters : List Kind) (returns : Kind)
+  | effectCallable (parameters : List Kind) (returns : Kind)
   | resultVariant (success : Bool) (payload : Kind)
   | exception | opaque
   | range
@@ -133,6 +133,12 @@ inductive Key where
 
 abbrev ExecutionPath := List Nat
 
+inductive ScalarValue where
+  | int (value : Int)
+  | bool (value : Bool)
+  | unit
+  | sequence (kind : SequenceKind) (units : List Nat)
+
 structure SymbolicValues where
   integer : Nat → Int
   units : Nat → List Nat
@@ -147,7 +153,7 @@ structure SymbolicValues where
 structure Inputs where
   values : SymbolicValues
   textMethod : TextMethod → List Nat → List Nat
-  intCallable : Nat → List Int → Int
+  callableResult : Nat → List ScalarValue → SymbolicValues
   assertionsEnabled : Bool
   externalResponse : ExecutionPath → Nat
   externalValues : ExecutionPath → SymbolicValues
@@ -210,7 +216,7 @@ inductive Term where
       (diverges : Bool) (arguments result : Term)
   | importModule (initializer : Term)
   | textMethod (method : TextMethod) (operand : Term)
-  | callableParameter (slot : Nat)
+  | callableParameter (slot : Nat) (returns : Kind)
   | function (firstSlot count : Nat) (body : Term)
   | invoke (callee arguments : Term)
   | assertionsEnabled
@@ -226,7 +232,7 @@ inductive Value where
   | bool (value : Bool)
   | unit
   | result (success : Bool) (payload : Value)
-  | intCallable (run : ExecutionPath → List Int → Eval Int)
+  | callable (run : ExecutionPath → List ScalarValue → Eval ScalarValue)
   | frozenSet (elements : List Key)
   | mapping (entries : List (Key × Value))
   | symbolicMap (kind : Kind) (contains : Key → Bool) (integer : Key → Int) (units : Key → List Nat)
@@ -325,8 +331,26 @@ def Value.textMethod (method : List Nat → List Nat) : Value → Eval Value
   | .immutableSequence .text units => .ok (.immutableSequence .text (method units))
   | _ => .error .invalidValue
 
-def Value.invoke (path : ExecutionPath) (arguments : List Int) : Value → Eval Value
-  | .intCallable run => (run path arguments).bind (fun value => .ok (.int value))
+def ScalarValue.toValue : ScalarValue → Value
+  | .int value => .int value
+  | .bool value => .bool value
+  | .unit => .unit
+  | .sequence kind units => .immutableSequence kind units
+
+def Value.asScalar : Value → Eval ScalarValue
+  | .int value => .ok (.int value)
+  | .bool value => .ok (.bool value)
+  | .unit => .ok .unit
+  | .immutableSequence kind units => .ok (.sequence kind units)
+  | _ => .error .invalidValue
+
+def scalars : List Value → Eval (List ScalarValue)
+  | [] => .ok []
+  | value :: rest => value.asScalar.bind fun scalar =>
+      (scalars rest).bind fun values => .ok (scalar :: values)
+
+def Value.invoke (path : ExecutionPath) (arguments : List ScalarValue) : Value → Eval Value
+  | .callable run => (run path arguments).bind (fun value => .ok value.toValue)
   | _ => .error .invalidValue
 
 def Value.asInt : Value → Eval Int
@@ -658,11 +682,15 @@ def integers : List Value → Eval RecursiveArgs
   | value :: rest => value.asInt.bind fun integer =>
       (integers rest).bind fun tail => .ok (integer :: tail)
 
-def recursiveLocals (previous : Nat → Eval Value) (firstSlot count : Nat)
-    (arguments : RecursiveArgs) (slot : Nat) : Eval Value :=
+def argumentLocals (previous : Nat → Eval Value) (firstSlot count : Nat)
+    (arguments : List α) (fallback : α) (encode : α → Value) (slot : Nat) : Eval Value :=
   if !(decide (slot < firstSlot)) && decide (slot < firstSlot + count) then
-    .ok (.int (arguments[slot - firstSlot]?.getD 0))
+    .ok (encode (arguments[slot - firstSlot]?.getD fallback))
   else previous slot
+
+def recursiveLocals (previous : Nat → Eval Value) (firstSlot count : Nat)
+    (arguments : RecursiveArgs) : Nat → Eval Value :=
+  argumentLocals previous firstSlot count arguments 0 .int
 
 def Eval.fold (step : Nat → σ → Eval σ) (initial : σ) : Nat → Eval σ
   | 0 => .ok initial
@@ -932,14 +960,16 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
       else initializer.eval input locals recursiveCall (1 :: path)
   | .textMethod method operand =>
       (operand.eval input locals recursiveCall (0 :: path)).bind (Value.textMethod (input.textMethod method))
-  | .callableParameter index => .ok (.intCallable (fun _ args => .ok (input.intCallable index args)))
-  | .function firstSlot count body => .ok (.intCallable fun callPath args =>
-      let bound := recursiveLocals locals firstSlot count args
-      (body.eval input bound (fun _ => .error .loopLimit) callPath).bind Value.asInt)
+  | .callableParameter index returns => .ok (.callable fun _ args =>
+      let values := input.callableResult index args
+      (Value.tupleElement returns (values.integer 0) (values.units 0)).bind Value.asScalar)
+  | .function firstSlot count body => .ok (.callable fun callPath args =>
+      let bound := argumentLocals locals firstSlot count args .unit ScalarValue.toValue
+      (body.eval input bound (fun _ => .error .loopLimit) callPath).bind Value.asScalar)
   | .invoke callee arguments =>
       (callee.eval input locals recursiveCall (0 :: path)).bind fun callee =>
         ((arguments.eval input locals recursiveCall (1 :: path)).bind Value.asTuple).bind fun arguments =>
-          (integers arguments).bind fun args => callee.invoke (2 :: path) args
+          (scalars arguments).bind fun args => callee.invoke (2 :: path) args
   | .assertionsEnabled => .ok (.bool input.assertionsEnabled)
   | .allowRaises ordinary grouped body =>
       Eval.attempt Except.ok
@@ -982,8 +1012,8 @@ private def expect (expected : Kind) (value : Kind × Term) : Except String Term
     if value.1 == element || value.1 == .unit then return value.2
   if let .optional element := value.1 then
     if element == expected then return .unwrap value.2
-  if let .effectIntCallable arity := expected then
-    if value.1 == .intCallable arity then return value.2
+  if let .effectCallable parameters returns := expected then
+    if value.1 == .pureCallable parameters returns then return value.2
   if let .result success failure := expected then
     if let .resultVariant isOk payload := value.1 then
       if payload == (if isOk then success else failure) then return value.2
@@ -1093,11 +1123,12 @@ private def annotation (records : Records) (fuel : Nat) (json : Json) : Except S
           if name == some "EffectCallable" && (loadedName effectName).isOk then pure (parameters, result, true)
           else throw "Unsupported callable effect annotation"
         | _ => throw "Expected callable argument and return types"
-      unless (← kindOf parameters) == "list" && (← annotation records fuel result) == .int do
-        throw "Expected an integer callable signature"
+      unless (← kindOf parameters) == "list" do throw "Expected callable argument types"
+      let returns ← annotation records fuel result
       let types ← (← parameters.getObjValAs? (List Json) "elements").mapM (annotation records fuel)
-      unless types.length <= 16 && types.all (· == .int) do throw "Expected integer callback parameters"
-      return if effectful then .effectIntCallable types.length else .intCallable types.length
+      unless types.length <= 16 && types.all Kind.isScalar && returns.isScalar do
+        throw "Expected a scalar callback signature"
+      return if effectful then .effectCallable types returns else .pureCallable types returns
     if name == some "Result" || name == some "FrozenMap" then
       let [left, right] := elements | throw "Expected two type arguments"
       let first ← annotation records fuel left
@@ -1243,11 +1274,11 @@ private def symbolicValue (fuel : Nat) (kind : Kind) : StateM Nat Term := do
     let index ← get
     modify (· + 1)
     return .setParameter index
-  | .intCallable _ => do
+  | .pureCallable _ returns => do
     let index ← get
     modify (· + 1)
-    return .callableParameter index
-  | .never | .exception | .range | .localList _ _ | .effectIntCallable _ => pure .fallthrough
+    return .callableParameter index returns
+  | .never | .exception | .range | .localList _ _ | .effectCallable _ _ => pure .fallthrough
   | .tuple members => do
     let terms ← members.mapM (symbolicValue fuel)
     return tupleTerms terms
@@ -1991,8 +2022,8 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let items := scope.items
     let formals ← parameters records function
     let kind ← annotation records 8 (← function.getObjVal? "returns")
-    unless formals.all (fun (_, parameter) => parameter == .int) && kind == .int do
-      throw "Expected a callback with an integer signature"
+    unless formals.all (fun (_, parameter) => parameter.isScalar) && kind.isScalar do
+      throw "Expected a callback with a scalar signature"
     let firstSlot := context.nextSlot + 16
     let (body, ranking) ← decodeCallee context key items records function formals firstSlot kind fuel
     let body := match ranking with
@@ -2000,7 +2031,7 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
         let arguments := (List.range formals.length).map (fun index => Term.slot (firstSlot + index))
         Term.recursion firstSlot formals.length index ascending 0 (tupleTerms arguments) body
       | none => body
-    return (.intCallable formals.length, .function firstSlot formals.length body)
+    return (.pureCallable (formals.map Prod.snd) kind, .function firstSlot formals.length body)
   | "tuple" =>
     unless (← json.getObjValAs? String "context") == "load" do
       throw "Expected a tuple expression"
@@ -2101,10 +2132,10 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     if let some name := (loadedName callee).toOption then
       if let some (kind, callback) := context.symbols.lookup name then
         match kind with
-        | .intCallable arity | .effectIntCallable arity =>
-          unless arity == values.length do throw "Expected every callback argument"
-          let arguments ← values.mapM (expect .int)
-          return (.int, .invoke callback (tupleTerms arguments))
+        | .pureCallable parameters returns | .effectCallable parameters returns =>
+          unless parameters.length == values.length do throw "Expected every callback argument"
+          let arguments ← (parameters.zip values).mapM fun (expected, value) => expect expected value
+          return (returns, .invoke callback (tupleTerms arguments))
         | _ => throw "Unsupported local call target"
     if (kindOf callee).toOption == some "attribute" && values.isEmpty then
       let method ← callee.getObjValAs? String "name"
@@ -2736,7 +2767,7 @@ end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 13 do
+  unless (← request.getObjValAs? Nat "version") == 14 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"

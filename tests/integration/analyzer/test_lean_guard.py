@@ -1124,6 +1124,49 @@ def calculate(value: int) -> int:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("same_argument", [True, False])
+def test_ast_models_repeat_calls_to_scalar_pure_callbacks(same_argument: bool) -> None:
+    argument = "text" if same_argument else 'text + "x"'
+    result = diagnostics(
+        f"""import efct
+
+@efct.pure()
+def calculate(test: efct.PureCallable[[str], bool], text: str, divisor: int) -> int:
+    if test(text) and not test({argument}):
+        return 1 // divisor
+    return 0
+"""
+    )
+    if LEAN_ENABLED and same_argument:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("suffix", ["x", ""])
+def test_ast_specializes_scalar_callbacks_in_effect_generic_calls(suffix: str) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.effects
+def apply[E: efct.EffectSet](callback: efct.EffectCallable[[str], str, E], value: str) -> str:
+    return callback(value)
+
+@efct.pure()
+def extend(value: str) -> str:
+    return value + "{suffix}"
+
+@efct.pure()
+def calculate(value: str) -> int:
+    return 1 // (len(apply(extend, value)) - len(value))
+"""
+    )
+    if LEAN_ENABLED and suffix:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
 @pytest.mark.parametrize("adjustment", [1, 0])
 def test_ast_checks_bodies_that_call_pure_string_methods(adjustment: int) -> None:
     result = diagnostics(

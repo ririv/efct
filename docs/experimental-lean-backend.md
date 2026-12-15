@@ -1,10 +1,11 @@
 # Experimental Lean backend for Python
 
-Efct can use Lean 4 to refine its Rust static analysis of exact integer
-operations in Python. This is an experimental build option on Unix. The
-standard Python and npm packages use the Rust analyzer without Lean.
+Efct can use Lean 4 to prove function and module initialization contracts
+from Python source ASTs. The experimental Unix build also supports targeted
+Lean proofs over exact-integer expressions from the Python HIR. The standard
+Python and npm packages use the Rust analyzer.
 
-## Supported proofs
+## Exact-integer proofs from HIR
 
 Efct derives obligations from the existing Python HIR. It models integer
 literals, unary plus and minus, addition, subtraction, multiplication, and
@@ -122,9 +123,10 @@ include tuples, optional values, results, and collections with scalar
 elements. An external declaration can permit a built-in exception family.
 Lean considers handlers for more specific subclasses because the actual
 exception may be a subclass of that family.
-The evaluator can
-invoke certified integer callbacks and specialize a higher-order call to a
-known project function. For exact strings, it models `strip` and `lower`
+The evaluator can invoke certified callbacks with scalar signatures and
+specialize a higher-order call to a known project function. The model gives
+repeated calls to the same pure callback with equal arguments equal results.
+For exact strings, it models `strip` and `lower`
 as total deterministic transformations whose contents are unconstrained. The evaluator defines signed
 integer division, modulo, positive and negative tuple indices, and evaluation
 of call arguments before the callee body. The whole-function proof uses
