@@ -14,10 +14,16 @@ inductive Kind where
   | result (success failure : Kind)
   | map (key item : Kind)
   | frozenSet (element : Kind)
+  | intCallable (arity : Nat)
+  | effectIntCallable (arity : Nat)
   | resultVariant (success : Bool) (payload : Kind)
   | exception
   | range
   deriving BEq, ToExpr
+
+inductive TextMethod where
+  | strip | lower | repr
+  deriving ToExpr
 
 inductive Arithmetic where
   | add | subtract | multiply | floorDivide | modulo
@@ -32,6 +38,7 @@ inductive ExceptionKind where
   | base | arithmetic | zeroDivision | lookup | index | key | assertion
   | os | runtime | notImplemented | value | typeError
   | group (leaves : List ExceptionKind)
+  | withMessage (kind : ExceptionKind) (units : List Nat) (quoted : Bool)
   | custom (name : String × String) (ancestors : List (String × String)) (base : ExceptionKind)
   deriving ToExpr
 
@@ -39,6 +46,7 @@ def sameExceptionName (left right : String × String) : Bool :=
   left.1 == right.1 && left.2 == right.2
 
 def ExceptionKind.matches : ExceptionKind → ExceptionKind → Bool
+  | .withMessage kind _ _, selector => kind.matches selector
   | .custom name parents _, .custom expected _ _ => sameExceptionName name expected || parents.any (sameExceptionName expected)
   | .custom _ _ base, selector => base.matches selector
   | _, .base
@@ -48,6 +56,16 @@ def ExceptionKind.matches : ExceptionKind → ExceptionKind → Bool
   | .assertion, .assertion | .os, .os | .runtime, .runtime | .notImplemented, .runtime
   | .notImplemented, .notImplemented | .value, .value | .typeError, .typeError => true
   | _, _ => false
+
+def ExceptionKind.keyRepr : ExceptionKind → Bool
+  | .key => true
+  | .custom _ _ parent => parent.keyRepr
+  | _ => false
+
+-- Convert fixed message literals at elaboration time. The evaluator works
+-- with code points and does not depend on the library's UTF-8 decoder.
+elab "efct_literal_units " literal:str : term =>
+  pure (toExpr (literal.getString.toList.map Char.toNat))
 
 def ExceptionKind.leaves : ExceptionKind → List ExceptionKind
   | .group leaves => leaves
@@ -101,6 +119,8 @@ structure Inputs where
   tupleInteger : Nat → Nat → Int
   tupleUnits : Nat → Nat → List Nat
   setElements : Nat → List Key
+  textMethod : TextMethod → List Nat → List Nat
+  intCallable : Nat → List Int → Int
   mapContains : Nat → Key → Bool
   mapInteger : Nat → Key → Int
   mapUnits : Nat → Key → List Nat
@@ -149,6 +169,8 @@ inductive Term where
   | sequence (first next : Term)
   | attempt (index : Nat) (action success handler : Term)
   | exception (kind : ExceptionKind)
+  | describedException (kind : ExceptionKind) (message : Term)
+  | exceptionString (value : Term)
   | raiseException (value : Term)
   | exceptionGroup (members : Term)
   | suppress (exceptionSlot residualSlot : Nat) (selectors : List ExceptionKind) (yes no : Term)
@@ -156,6 +178,10 @@ inductive Term where
   | mergeGroup (residualSlot mergedSlot : Nat) (pending : List Nat) (yes no : Term)
   | handleException (index : Nat) (selectors : List ExceptionKind) (yes no : Term)
   | console
+  | textMethod (method : TextMethod) (operand : Term)
+  | callableParameter (slot : Nat)
+  | function (firstSlot count : Nat) (body : Term)
+  | invoke (callee arguments : Term)
   | assertionsEnabled
   | allowRaises (ordinary grouped : List ExceptionKind) (body : Term)
   | loopLimit
@@ -167,6 +193,7 @@ inductive Value where
   | bool (value : Bool)
   | unit
   | result (success : Bool) (payload : Value)
+  | intCallable (run : List Int → Eval Int)
   | frozenSet (elements : List Key)
   | mapping (entries : List (Key × Value))
   | symbolicMap (kind : Kind) (contains : Key → Bool) (integer : Key → Int) (units : Key → List Nat)
@@ -242,6 +269,19 @@ def Value.resultIsOk : Value → Eval Value
   | .result success _ => .ok (.bool success)
   | _ => .error .invalidValue
 
+def Value.exceptionString (repr : List Nat → List Nat) : Value → Eval Value
+  | .exception (.withMessage _ units quoted) =>
+    .ok (.immutableSequence .text (if quoted then repr units else units))
+  | _ => .error .invalidValue
+
+def Value.textMethod (method : List Nat → List Nat) : Value → Eval Value
+  | .immutableSequence .text units => .ok (.immutableSequence .text (method units))
+  | _ => .error .invalidValue
+
+def Value.invoke (arguments : List Int) : Value → Eval Value
+  | .intCallable run => (run arguments).bind (fun value => .ok (.int value))
+  | _ => .error .invalidValue
+
 def Value.asInt : Value → Eval Int
   | .int value => .ok value
   | _ => .error .invalidValue
@@ -290,7 +330,7 @@ def Value.concatenate : Value → Value → Eval Value
   | _, _ => .error .invalidValue
 
 def makeRange (start stop step : Int) : Eval Value :=
-  if step = 0 then .error (.raised .value)
+  if step = 0 then .error (.raised (ExceptionKind.withMessage .value (efct_literal_units "range() arg 3 must not be zero") false))
   else if step = 1 then .ok (.range start step (stop - start).toNat)
   else
     let distance := if step < 0 then start - stop else stop - start
@@ -308,7 +348,7 @@ def Value.iterationElement : Value → Nat → Eval Value
 
 -- Normalize negative Python indices before looking up a tuple element.
 def Value.atOffset : List Value → Int → Eval Value
-  | [], _ => .error (.raised .index)
+  | [], _ => .error (.raised (ExceptionKind.withMessage .index (efct_literal_units "tuple index out of range") false))
   | first :: rest, offset => if offset = 0 then .ok first else atOffset rest (offset - 1)
 
 def signedOffset (length : Nat) (index : Int) : Int :=
@@ -320,8 +360,8 @@ def Value.subscript : Value → Int → Eval Value
       let offset := signedOffset length index
       if -(Int.ofNat length) ≤ index then
         if index < Int.ofNat length then tupleElement kind (integer offset.toNat) (units offset.toNat)
-        else .error (.raised .index)
-      else .error (.raised .index)
+        else .error (.raised (ExceptionKind.withMessage .index (efct_literal_units "tuple index out of range") false))
+      else .error (.raised (ExceptionKind.withMessage .index (efct_literal_units "tuple index out of range") false))
   | _, _ => .error .invalidValue
 
 def Value.atPosition : List Value → Nat → Eval Value
@@ -577,8 +617,14 @@ def Arithmetic.eval (op : Arithmetic) (left right : Int) : Eval Value :=
   | .add => .ok (.int (left + right))
   | .subtract => .ok (.int (left - right))
   | .multiply => .ok (.int (left * right))
-  | .floorDivide => if right = 0 then .error (.raised .zeroDivision) else .ok (.int (Int.fdiv left right))
-  | .modulo => if right = 0 then .error (.raised .zeroDivision) else .ok (.int (Int.fmod left right))
+  | .floorDivide =>
+      if right = 0 then
+        .error (.raised (.withMessage .zeroDivision (efct_literal_units "integer division or modulo by zero") false))
+      else .ok (.int (Int.fdiv left right))
+  | .modulo =>
+      if right = 0 then
+        .error (.raised (.withMessage .zeroDivision (efct_literal_units "integer modulo by zero") false))
+      else .ok (.int (Int.fmod left right))
 
 def Relation.eval (relation : Relation) (left right : Int) : Bool :=
   match relation with
@@ -733,6 +779,12 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
         (fun kind => handler.eval input (extend locals index (.exception kind)) recursiveCall)
         (action.eval input locals recursiveCall)
   | .exception kind => .ok (.exception kind)
+  | .describedException kind message =>
+      (message.eval input locals recursiveCall).bind fun
+        | .immutableSequence .text units => .ok (.exception (.withMessage kind units kind.keyRepr))
+        | _ => .error .invalidValue
+  | .exceptionString value =>
+      (value.eval input locals recursiveCall).bind (Value.exceptionString (input.textMethod .repr))
   | .raiseException term =>
       (term.eval input locals recursiveCall).bind fun
         | .exception kind => .error (.raised kind)
@@ -766,6 +818,16 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
           if selectors.any kind.matches then yes.eval input locals recursiveCall else no.eval input locals recursiveCall
       | _ => .error .invalidValue
   | .console => .error .console
+  | .textMethod method operand =>
+      (operand.eval input locals recursiveCall).bind (Value.textMethod (input.textMethod method))
+  | .callableParameter index => .ok (.intCallable (fun args => .ok (input.intCallable index args)))
+  | .function firstSlot count body => .ok (.intCallable fun args =>
+      let bound := recursiveLocals locals firstSlot count args
+      (body.eval input bound (fun _ => .error .loopLimit)).bind Value.asInt)
+  | .invoke callee arguments =>
+      (callee.eval input locals recursiveCall).bind fun callee =>
+        ((arguments.eval input locals recursiveCall).bind Value.asTuple).bind fun arguments =>
+          (integers arguments).bind fun args => callee.invoke args
   | .assertionsEnabled => .ok (.bool input.assertionsEnabled)
   | .allowRaises ordinary grouped body =>
       Eval.attempt Except.ok
@@ -806,6 +868,8 @@ private def expect (expected : Kind) (value : Kind × Term) : Except String Term
     if value.1 == element || value.1 == .unit then return value.2
   if let .optional element := value.1 then
     if element == expected then return .unwrap value.2
+  if let .effectIntCallable arity := expected then
+    if value.1 == .intCallable arity then return value.2
   if let .result success failure := expected then
     if let .resultVariant isOk payload := value.1 then
       if payload == (if isOk then success else failure) then return value.2
@@ -906,6 +970,20 @@ private def annotation (records : Records) (fuel : Nat) (json : Json) : Except S
       unless kind.isScalar do throw "Unsupported frozenset element"
       return .frozenSet kind
     let name := (efctAttribute typeName).toOption
+    if name == some "PureCallable" || name == some "EffectCallable" then
+      let (parameters, result, effectful) ← match elements with
+        | [parameters, result] =>
+          if name == some "PureCallable" then pure (parameters, result, false)
+          else throw "Expected an effect variable"
+        | [parameters, result, effectName] =>
+          if name == some "EffectCallable" && (loadedName effectName).isOk then pure (parameters, result, true)
+          else throw "Unsupported callable effect annotation"
+        | _ => throw "Expected callable argument and return types"
+      unless (← kindOf parameters) == "list" && (← annotation records fuel result) == .int do
+        throw "Expected an integer callable signature"
+      let types ← (← parameters.getObjValAs? (List Json) "elements").mapM (annotation records fuel)
+      unless types.length <= 16 && types.all (· == .int) do throw "Expected integer callback parameters"
+      return if effectful then .effectIntCallable types.length else .intCallable types.length
     if name == some "Result" || name == some "FrozenMap" then
       let [left, right] := elements | throw "Expected two type arguments"
       let first ← annotation records fuel left
@@ -1048,7 +1126,11 @@ private def symbolicValue (fuel : Nat) (kind : Kind) : StateM Nat Term := do
     let index ← get
     modify (· + 1)
     return .setParameter index
-  | .never | .exception | .range | .localList _ _ => pure .fallthrough
+  | .intCallable _ => do
+    let index ← get
+    modify (· + 1)
+    return .callableParameter index
+  | .never | .exception | .range | .localList _ _ | .effectIntCallable _ => pure .fallthrough
   | .tuple members => do
     let terms ← members.mapM (symbolicValue fuel)
     return tupleTerms terms
@@ -1080,6 +1162,7 @@ private inductive Binding where
   | importedModule (moduleName : String)
   | builtinLen
   | builtinSum
+  | builtinStr
   | builtinFrozenSet
   | builtinRange
   | other
@@ -1222,6 +1305,7 @@ private structure Context where
   activeFunctions : List (String × String)
   builtinLen : Bool
   builtinSum : Bool
+  builtinStr : Bool
   builtinFrozenSet : Bool
   builtinRange : Bool
   builtinExceptions : Bool
@@ -1295,6 +1379,7 @@ private def resolveTarget (context : Context) (callee : Json) :
       | none =>
         if name == "len" && context.builtinLen then pure (none, name, Binding.builtinLen)
         else if name == "sum" && context.builtinSum then pure (none, name, Binding.builtinSum)
+        else if name == "str" && context.builtinStr then pure (none, name, Binding.builtinStr)
         else if name == "frozenset" && context.builtinFrozenSet then pure (none, name, Binding.builtinFrozenSet)
         else if name == "range" && context.builtinRange then pure (none, name, Binding.builtinRange)
         else throw "Unknown global call target"
@@ -1540,9 +1625,32 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       return (.sequence .bytes, .sequenceLiteral .bytes (← octets literal.toList))
     | _ => throw "Unsupported constant"
   | "name" =>
-    let some value := context.symbols.lookup (← loadedName json)
-      | throw "Expected a declared parameter"
-    return value
+    let name ← loadedName json
+    if let some value := context.symbols.lookup name then return value
+    let (moduleName, name, binding) ← resolveTarget context json
+    let module := moduleName.getD context.moduleName
+    let (items, definition) ← match moduleName with
+      | none => pure (context.items, some binding)
+      | some module => do
+        let items ← moduleItems (← context.projectSources.getObjValAs? String module)
+        pure (items, ← globalBinding items context.projectSources name)
+    let some (.function function) := definition | throw "Expected a project function value"
+    let key := (module, name)
+    if context.activeFunctions.contains key || context.activeFunctions.length >= 5 then
+      throw "Recursive callback reference"
+    let records ← if moduleName.isNone then pure context.records else recordKinds module items context.projectSources
+    let formals ← parameters records function
+    let kind ← annotation records 8 (← function.getObjVal? "returns")
+    unless formals.all (fun (_, parameter) => parameter == .int) && kind == .int do
+      throw "Expected a callback with an integer signature"
+    let firstSlot := context.nextSlot + 16
+    let (body, ranking) ← decodeCallee context key items records function formals firstSlot kind fuel
+    let body := match ranking with
+      | some (index, ascending) =>
+        let arguments := (List.range formals.length).map (fun index => Term.slot (firstSlot + index))
+        Term.recursion firstSlot formals.length index ascending (tupleTerms arguments) body
+      | none => body
+    return (.intCallable formals.length, .function firstSlot formals.length body)
   | "tuple" =>
     unless (← json.getObjValAs? String "context") == "load" do
       throw "Expected a tuple expression"
@@ -1630,18 +1738,36 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       else if no.1 == .unit then optionalKind yes.1 else yes.1
     return (kind, .branch condition (← expect kind yes) (← expect kind no))
   | "call" =>
-    let (importModule, name, binding) ← resolveTarget context (← json.getObjVal? "callee")
+    let callee ← json.getObjVal? "callee"
     unless (← json.getObjValAs? (Array Json) "keywords").isEmpty do
       throw "Keyword arguments are unsupported"
     let args ← json.getObjValAs? (List Json) "arguments"
     unless args.length <= 16 do
       throw "Too many call arguments"
     let values ← args.mapM (decodeTerm context fuel)
+    if let some name := (loadedName callee).toOption then
+      if let some (kind, callback) := context.symbols.lookup name then
+        match kind with
+        | .intCallable arity | .effectIntCallable arity =>
+          unless arity == values.length do throw "Expected every callback argument"
+          let arguments ← values.mapM (expect .int)
+          return (.int, .invoke callback (tupleTerms arguments))
+        | _ => throw "Unsupported local call target"
+    if (kindOf callee).toOption == some "attribute" && values.isEmpty then
+      let method ← callee.getObjValAs? String "name"
+      if ["strip", "lower"].contains method then
+        let receiver ← callee.getObjVal? "value"
+        if let .ok (.sequence .text, receiver) := decodeTerm context fuel receiver then
+          return (.sequence .text, .textMethod (if method == "strip" then .strip else .lower) receiver)
+    let (importModule, name, binding) ← resolveTarget context callee
     if let .builtinLen := binding then
       let [(kind, value)] := values | throw "Expected one argument to len"
       match kind with
       | .tuple _ | .variadic _ | .sequence _ | .localList _ _ => return (.int, .length value)
       | _ => throw "Unsupported argument to len"
+    if let .builtinStr := binding then
+      let [(.exception, value)] := values | throw "Expected a caught exception"
+      return (.sequence .text, .exceptionString value)
     if let .builtinSum := binding then
       let [(kind, value)] := values | throw "Expected one argument to sum"
       match kind with
@@ -1704,27 +1830,34 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       throw "Recursive or deeply nested call"
     let firstSlot := context.nextSlot + 16
     let kind ← annotation records 8 (← function.getObjVal? "returns")
-    let body ← function.getObjValAs? (List Json) "body"
-    let ranking := recursionRank name formals kind body
-    let names ← localNames 32 body
-    let callee := { context with
-      moduleName := moduleName
-      items := items
-      records := records
-      symbols := slotSymbols formals firstSlot
-      localNames := formals.map Prod.fst ++ names
-      nextSlot := firstSlot + 16
-      activeFunctions := key :: context.activeFunctions
-      currentException := none
-      recursive := ranking.isSome
-    }
-    let body ← decodeBlock callee kind fuel body (functionExit kind)
+    let (body, ranking) ← decodeCallee context key items records function formals firstSlot kind fuel
     if let some (index, ascending) := ranking then
       return (kind, .recursion firstSlot formals.length index ascending (tupleTerms arguments) body)
     let program := arguments.zipIdx.foldr (fun (arg, index) body =>
       Term.bind (firstSlot + index) arg body) body
     return (kind, program)
   | _ => throw "Unsupported AST expression"
+
+private partial def decodeCallee (context : Context) (key : String × String)
+    (items : List Json) (records : Records) (function : Json) (formals : List (String × Kind))
+    (firstSlot : Nat) (kind : Kind) (fuel : Nat) :
+    Except String (Term × Option (Nat × Bool)) := do
+  let (moduleName, name) := key
+  let body ← function.getObjValAs? (List Json) "body"
+  let ranking := recursionRank name formals kind body
+  let names ← localNames 32 body
+  let callee := { context with
+    moduleName := moduleName
+    items := items
+    records := records
+    symbols := slotSymbols formals firstSlot
+    localNames := formals.map Prod.fst ++ names
+    nextSlot := firstSlot + 16
+    activeFunctions := key :: context.activeFunctions
+    currentException := none
+    recursive := ranking.isSome
+  }
+  return (← decodeBlock callee kind fuel body (functionExit kind), ranking)
 
 private partial def raisedValue (context : Context) (expression : Json) : Except String Term := do
   if expression == .null then
@@ -1737,7 +1870,7 @@ private partial def raisedValue (context : Context) (expression : Json) : Except
       return value
     let exception ← exceptionClass 8 context expression
     if let .group _ := exception then throw "Expected a constructed exception group"
-    return .exception exception
+    return .exception (.withMessage exception [] false)
   | "call" =>
     unless (← expression.getObjValAs? (List Json) "keywords").isEmpty do
       throw "Exception keywords are unsupported"
@@ -1758,17 +1891,16 @@ private partial def raisedValue (context : Context) (expression : Json) : Except
           return value
         raisedValue context entry
       return .sequence message (.exceptionGroup (tupleTerms values))
-    let exception := Term.exception exception
     match arguments with
-    | [] => return exception
+    | [] => return .exception (.withMessage exception [] false)
     | [message] =>
       let message ← expect (.sequence .text) (← decodeTerm context 32 message)
-      return .sequence message exception
+      return .describedException exception message
     | _ => throw "Unsupported exception arguments"
   | "attribute" =>
     let caught ← exceptionClass 8 context expression
     if let .group _ := caught then throw "Expected a constructed exception group"
-    return .exception caught
+    return .exception (.withMessage caught [] false)
   | _ => throw "Unsupported raised expression"
 
 private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
@@ -1824,12 +1956,12 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
     flow.bindAction context fuel term body
   | "assert" =>
     let condition ← expect .bool (← decodeTerm context 32 (← statement.getObjVal? "condition"))
-    let failure := Term.raiseException (.exception .assertion)
     let message ← statement.getObjVal? "message"
-    let failure ← if message == .null then pure failure
+    let failure ← if message == .null then pure (Term.raiseException (.exception (.withMessage .assertion [] false)))
       else do
-        let (_, message) ← decodeTerm context 32 message
-        pure (.sequence message failure)
+        let (kind, message) ← decodeTerm context 32 message
+        if kind == .sequence .text then pure (Term.raiseException (.describedException .assertion message))
+        else pure (.sequence message (.raiseException (.exception .assertion)))
     let disabled ← next context fuel
     let enabled ← if flow.onRaise.isNone then
       pure (Term.branch condition disabled failure)
@@ -2123,7 +2255,7 @@ end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 9 do
+  unless (← request.getObjValAs? Nat "version") == 10 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"
@@ -2143,6 +2275,7 @@ private def decodeProgram (payload : String) : Except String Term := do
   let (symbols, _) := build.run 0
   let builtinLen ← request.getObjValAs? Bool "builtin_len"
   let builtinSum ← request.getObjValAs? Bool "builtin_sum"
+  let builtinStr ← request.getObjValAs? Bool "builtin_str"
   let builtinFrozenSet ← request.getObjValAs? Bool "builtin_frozen_set"
   let builtinRange ← request.getObjValAs? Bool "builtin_range"
   let builtinExceptions ← request.getObjValAs? Bool "builtin_exceptions"
@@ -2161,6 +2294,7 @@ private def decodeProgram (payload : String) : Except String Term := do
     activeFunctions := [(moduleName, name)]
     builtinLen := builtinLen
     builtinSum := builtinSum
+    builtinStr := builtinStr
     builtinFrozenSet := builtinFrozenSet
     builtinRange := builtinRange
     builtinExceptions := builtinExceptions

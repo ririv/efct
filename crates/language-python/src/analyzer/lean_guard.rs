@@ -105,6 +105,7 @@ pub(super) struct ProofContext<'a> {
     ast_totality: Cell<Option<bool>>,
     builtin_len: bool,
     builtin_sum: bool,
+    builtin_str: bool,
     builtin_frozen_set: bool,
     builtin_range: bool,
     builtin_exceptions: bool,
@@ -169,6 +170,7 @@ impl<'a> ProofContext<'a> {
             ast_totality: Cell::new(None),
             builtin_len: !externals.contains_key("len"),
             builtin_sum: !externals.contains_key("sum"),
+            builtin_str: !externals.contains_key("str"),
             builtin_frozen_set: !externals.contains_key("frozenset"),
             builtin_range: !externals.contains_key("range"),
             builtin_exceptions: !externals
@@ -340,6 +342,7 @@ impl<'a> ProofContext<'a> {
             project_sources: self.source_modules,
             builtin_len: self.builtin_len,
             builtin_sum: self.builtin_sum,
+            builtin_str: self.builtin_str,
             builtin_frozen_set: self.builtin_frozen_set,
             builtin_range: self.builtin_range,
             builtin_exceptions: self.builtin_exceptions,
@@ -445,6 +448,13 @@ fn ast_value_type(kind: &Type) -> bool {
         Type::FrozenMap(key, value) => ast_scalar_type(key) && ast_scalar_type(value),
         Type::TupleFixed(elements) => elements.iter().all(ast_value_type),
         Type::Option(element) => ast_value_type(element),
+        Type::PureCallable {
+            parameters,
+            returns,
+        } => {
+            parameters.iter().all(|parameter| parameter == &Type::Int)
+                && returns.as_ref() == &Type::Int
+        }
         Type::Result(success, failure) => ast_value_type(success) && ast_value_type(failure),
         Type::Record { fields, .. } => fields.iter().all(|(_, kind)| ast_value_type(kind)),
         _ => ast_scalar_type(kind),

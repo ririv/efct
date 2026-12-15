@@ -89,13 +89,17 @@ raising expression into the handler. A finalizer runs before a pending return,
 exception, `break`, or `continue` takes effect. A return expression is evaluated
 before the finalizer. Assertions are checked both with and without CPython
 optimization. The evaluator partitions modeled exception group leaves for
-`except*` and `contextlib.suppress`. It tracks the exception classes observable
-by handlers, without modeling exception object identity or metadata.
+`except*` and `contextlib.suppress`. The model tracks exception classes and
+explicit string messages. For modeled single exceptions it can also check
+`str(error)` in a handler.
 
 Lean checks that evaluation returns normally for every allowed input
 without reaching a modeled console operation. For declarations that permit
 registered built-in exceptions or exception group leaves, Lean can also
-prove that any escaping exception is covered by that declaration. The evaluator defines signed
+prove that any escaping exception is covered by that declaration. The evaluator can
+invoke certified integer callbacks and specialize a higher-order call to a
+known project function. For exact strings, it models `strip` and `lower`
+as total deterministic transformations whose contents are unconstrained. The evaluator defines signed
 integer division, modulo, positive and negative tuple indices, and evaluation
 of call arguments before the callee body. The whole-function proof uses
 nonnegativity of integer squares, including squares computed from local values.

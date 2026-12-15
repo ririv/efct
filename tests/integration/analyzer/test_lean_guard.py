@@ -861,6 +861,87 @@ def wrap(value: int) -> int:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("adjustment", [1, 0])
+def test_ast_models_certified_pure_callbacks(adjustment: int) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.pure()
+def calculate(callback: efct.PureCallable[[int], int], value: int) -> int:
+    selected = callback
+    divisor = selected(value)
+    return 1 // (divisor * divisor + {adjustment})
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [1, 0])
+def test_ast_specializes_effect_generic_calls_with_a_pure_callback(adjustment: int) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.effects
+def apply[E: efct.EffectSet](callback: efct.EffectCallable[[int], int, E], value: int) -> int:
+    return callback(value)
+
+@efct.pure()
+def square(value: int) -> int:
+    return value * value + {adjustment}
+
+@efct.pure()
+def calculate(value: int) -> int:
+    return 1 // apply(square, value)
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("adjustment", [1, 0])
+def test_ast_checks_bodies_that_call_pure_string_methods(adjustment: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(text: str) -> int:
+    length = len(text.strip().lower())
+    return 1 // (length * length + {adjustment})
+"""
+    )
+    if LEAN_ENABLED and adjustment == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("expected", ["known", "other"])
+def test_ast_checks_the_message_of_a_caught_exception(expected: str) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(value: int) -> int:
+    try:
+        raise ValueError("known")
+    except ValueError as error:
+        if str(error) == "{expected}":
+            return value
+    print("unexpected message")
+    return value
+"""
+    )
+    if LEAN_ENABLED and expected == "known":
+        assert result == []
+    else:
+        assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
 @pytest.mark.parametrize("element", [1, 2])
 def test_ast_compares_frozen_sets_by_membership(element: int) -> None:
     result = diagnostics(

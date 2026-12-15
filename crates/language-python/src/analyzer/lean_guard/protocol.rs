@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(super) const VERSION: u8 = 1;
-pub(super) const AST_VERSION: u8 = 9;
+pub(super) const AST_VERSION: u8 = 10;
 const LEAN_REVISION: &str = "68218e876d2a38b1985b8590fff244a83c321783";
 
 #[derive(Serialize)]
@@ -123,6 +123,7 @@ pub(super) struct AstObligation<'a> {
     pub project_sources: Option<&'a std::collections::BTreeMap<&'a str, &'a str>>,
     pub builtin_len: bool,
     pub builtin_sum: bool,
+    pub builtin_str: bool,
     pub builtin_frozen_set: bool,
     pub builtin_range: bool,
     pub builtin_exceptions: bool,

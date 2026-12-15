@@ -42,6 +42,8 @@ macro \"efct_ast_simplify\" : tactic => `(tactic|
     EfctAst.bindIf, EfctAst.bindOk, EfctAst.bindError,
     EfctAst.completedIf, EfctAst.completedOk, EfctAst.completedError,
     EfctAst.attemptIf, EfctAst.attemptOk, EfctAst.attemptRaised,
+    EfctAst.Value.invoke, EfctAst.Value.textMethod, EfctAst.Value.exceptionString,
+    EfctAst.ExceptionKind.keyRepr,
     EfctAst.Value.asInt, EfctAst.Value.asBool, EfctAst.Value.isNone, EfctAst.Value.unwrap,
     EfctAst.Value.resultIsOk, EfctAst.Value.resultPayload,
     EfctAst.Value.asKey, EfctAst.Value.freeze, EfctAst.keysOf, EfctAst.sameMembers,
