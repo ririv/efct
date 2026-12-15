@@ -417,7 +417,10 @@ impl FunctionAnalyzer<'_> {
                             }
                             None => match homogeneous_tuple_element(&value.value_type) {
                                 Some(element)
-                                    if self.lean.tuple_index_in_bounds(slice, elements.len()) =>
+                                    if self.lean.ast_proves_totality()
+                                        || self
+                                            .lean
+                                            .tuple_index_in_bounds(slice, elements.len()) =>
                                 {
                                     SubscriptOutcome::Total(element)
                                 }

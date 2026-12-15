@@ -50,36 +50,44 @@ def positive_scale(value: int, offset: int) -> int:
 ## Proofs from the CPython AST
 
 For supported pure functions, Efct sends the complete original module AST
-with the source span identifying the function. Lean checks the selected
-function's AST and constructs its own typed fragment. The first fragment
-covers functions with exact integer parameters, integer or Boolean returns,
-integer arithmetic and comparisons, short-circuit Boolean expressions,
-conditional expressions, and `if` blocks with returns.
+with the source span identifying the function. Lean resolves the selected
+body and constructs its own typed fragment. The fragment covers exact integer
+and Boolean values, fixed tuples of supported values, short-circuit Boolean
+expressions, conditionals, and returning `if` blocks. It also covers
+nonrecursive calls to supported same-module definitions with unambiguous
+global bindings and explicit positional arguments.
 
-Lean checks that evaluating the modeled function body returns a value for
-every assignment of exact integer inputs. Its evaluator defines which sides
-of a branch execute, how floor division and modulo round for signed integers,
-and when a zero divisor makes evaluation fail. Rust uses a checked theorem
-from this path to discharge integer division and modulo exceptions. If the
-AST proof cannot finish, the existing HIR obligations and ordinary verifier
-are available as fallbacks.
+Lean checks that evaluation returns normally for every allowed input
+without reaching a modeled console operation. The evaluator defines signed
+integer division, modulo, positive and negative tuple indices, and evaluation
+of call arguments before the callee body. It treats a reached `print`
+statement as outside pure evaluation, so a proof can establish that such a
+statement is unreachable. The Rust analyzer still validates call targets and
+the runtime checks their identities.
 
 ```python
-@pure()
-def exceeds(x: int, y: int) -> bool:
-    return y > 2 and x // (y - 2) > 100
+from efct import partial, pure
 
 @pure()
-def quotient(x: int, y: int) -> int:
-    return x // (y if y != 0 else 1)
+def lookup(values: tuple[int, int], i: int) -> int:
+    return values[i if i >= -len(values) and i < len(values) else 0]
+
+@pure(partial.Raise(ZeroDivisionError))
+def divide(x: int, divisor: int) -> int:
+    return x // divisor
+
+@pure()
+def safe_divide(x: int, divisor: int) -> int:
+    return divide(x, divisor if divisor != 0 else 1)
 ```
 
 The request is bound to the source AST, function span, and pinned Lean
-revision. The CPython frontend, the correspondence between the Lean
-evaluator and CPython, and runtime exact-type contracts are part of the
-trust boundary. The AST path verifies the selected function's modeled body.
-The Rust analyzer continues checking declarations, dependencies, and effects
-outside this fragment.
+revision. Efct also checks whether external symbol definitions override the
+builtin `len` before authorizing its tuple-length model. The CPython frontend,
+the correspondence between the Lean evaluator and CPython, and runtime
+exact-type and dependency contracts are part of the trust boundary. Existing
+HIR obligations and ordinary analysis handle constructs outside the AST
+fragment.
 
 ## Build and test
 

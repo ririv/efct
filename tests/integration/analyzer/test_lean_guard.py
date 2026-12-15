@@ -334,3 +334,160 @@ print(compute())
         assert output == "(False, -3, 7)\n"
     else:
         assert "ZeroDivisionError" in output
+
+
+@pytest.mark.parametrize(("boundary", "safe"), [("<", True), ("<=", False)])
+def test_ast_extended_fixed_tuple_index(boundary: str, safe: bool) -> None:
+    source = f"""from efct import pure
+
+@pure()
+def lookup(values: tuple[int, int], index: int) -> int:
+    return values[index if index >= -len(values) and index {boundary} len(values) else 0]
+"""
+    result = diagnostics(source)
+    if safe and LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("IndexError" in str(item["message"]) for item in result)
+
+
+AST_CALLS = """from efct import partial, pure
+
+@pure(partial.Raise(ZeroDivisionError))
+def divide(x: int, y: int) -> int:
+    return x // y
+
+@pure()
+def calculate(x: int, y: int) -> int:
+    return divide(x, y if y != 0 else 1)
+"""
+
+
+def test_ast_extended_specializes_same_module_calls() -> None:
+    result = diagnostics(AST_CALLS)
+    if LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any(
+            item["function"] == "calculate" and "ZeroDivisionError" in str(item["message"])
+            for item in result
+        )
+    unsafe = AST_CALLS.replace("y if y != 0 else 1", "y if y == 0 else 1")
+    assert any(
+        item["function"] == "calculate" and "ZeroDivisionError" in str(item["message"])
+        for item in diagnostics(unsafe)
+    )
+
+
+def test_ast_extended_checks_even_unused_call_arguments() -> None:
+    source = """from efct import pure
+
+@pure()
+def ignore(x: int) -> int:
+    return 1
+
+@pure()
+def caller(y: int) -> int:
+    return ignore(1 // y)
+"""
+    assert any(
+        item["function"] == "caller" and "ZeroDivisionError" in str(item["message"])
+        for item in diagnostics(source)
+    )
+
+
+@pytest.mark.parametrize(("upper", "safe"), [(0, True), (2, False)])
+def test_ast_extended_proves_console_unreachable_through_call(upper: int, safe: bool) -> None:
+    source = f"""from efct import pure
+
+@pure()
+def small(x: int) -> bool:
+    return x <= {upper}
+
+@pure()
+def calculate(x: int) -> int:
+    if x > 0 and small(x):
+        print("console")
+    return x
+"""
+    result = diagnostics(source)
+    if safe and LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
+@pytest.mark.skipif(not LEAN_ENABLED, reason="requires the Lean-enabled extension")
+def test_ast_extended_call_proof_preserves_runtime_dependency_binding(tmp_path: Path) -> None:
+    (tmp_path / "proved_calls.py").write_text(AST_CALLS, encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """import efct
+import proved_calls
+
+assert proved_calls.calculate(7, -3) == -3
+assert proved_calls.calculate(7, 0) == 7
+proved_calls.divide = lambda x, y: 0
+try:
+    proved_calls.calculate(7, 3)
+except efct.EfctIntegrityError:
+    pass
+else:
+    raise AssertionError("A whole-function proof must preserve runtime callee identity checks")
+""",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_ast_extended_does_not_treat_external_len_as_builtin() -> None:
+    source = """from efct import pure
+
+@pure()
+def caller(values: tuple[int, int], i: int) -> int:
+    return values[i if i >= 0 and i < len(values) else 0]
+"""
+    envelope = json.loads(encode_source(source.encode("utf-8"), "fixture.py"))
+    language = {key: value for key, value in envelope["language"].items() if key != "root"}
+    project = {
+        "protocol_version": 1,
+        "language": language,
+        "root": "fixture.py",
+        "modules": [{"name": "__single__", "envelope": envelope}],
+        "policy": "default",
+        "external_symbols": [
+            {
+                "path": "len",
+                "parameters": ["tuple[int, int]"],
+                "returns": "int",
+                "effects": ["console"],
+                "trust": {"kind": "audited", "evidence": "fixture-binding"},
+            }
+        ],
+    }
+    result = json.loads(_core.check_project(json.dumps(project).encode("utf-8")))
+    assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
+def test_ast_extended_does_not_discharge_recursive_calls() -> None:
+    source = """from efct import partial, pure
+
+@pure(partial.Diverge())
+def recurse(x: int) -> int:
+    return recurse(x)
+
+@pure()
+def caller(x: int) -> int:
+    return recurse(x)
+"""
+    assert any(
+        item["function"] == "caller" and "undeclared partial behavior diverge" in str(item["message"])
+        for item in diagnostics(source)
+    )

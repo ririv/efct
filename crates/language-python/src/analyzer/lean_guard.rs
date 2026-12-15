@@ -4,8 +4,8 @@ mod protocol;
 
 pub(super) use protocol::Predicate;
 use protocol::{
-    Arithmetic, Assumption, AstObligation, CheckedReply, Goal, Integer, Obligation, Outcome,
-    Relation, Request, VERSION,
+    AST_VERSION, Arithmetic, Assumption, AstObligation, CheckedReply, Goal, Integer, Obligation,
+    Outcome, Relation, Request, VERSION,
 };
 
 use std::cell::{Cell, RefCell};
@@ -60,14 +60,15 @@ impl ProofCache {
         result
     }
 
-    fn check_ast(&self, ast: &str, span: SourceSpan) -> bool {
+    fn check_ast(&self, ast: &str, span: SourceSpan, builtin_len: bool) -> bool {
         let Some(bin) = LEAN_BIN else {
             return false;
         };
         let Some(request) = Request::new(&AstObligation {
-            version: VERSION,
+            version: AST_VERSION,
             function_span: span,
             ast,
+            builtin_len,
         }) else {
             return false;
         };
@@ -104,6 +105,7 @@ pub(super) struct ProofContext<'a> {
     assumptions: Vec<Assumption>,
     ast: Option<&'a str>,
     ast_totality: Cell<Option<bool>>,
+    builtin_len: bool,
 }
 
 impl<'a> ProofContext<'a> {
@@ -111,6 +113,7 @@ impl<'a> ProofContext<'a> {
         cache: &'a ProofCache,
         function: &'a Function,
         signature: &FunctionSignature,
+        builtin_len: bool,
     ) -> Self {
         let mut parameters = BTreeMap::new();
         if LEAN_BIN.is_some() {
@@ -131,10 +134,16 @@ impl<'a> ProofContext<'a> {
         // Lean checks the original AST, including types and both arms of each branch.
         let ast = function.source_ast.as_deref().filter(|_| {
             function.declaration.is_pure()
-                && signature.parameters.iter().all(|kind| *kind == Type::Int)
-                && matches!(signature.returns, Type::Int | Type::Bool)
+                && signature.parameters.iter().all(ast_value_type)
+                && ast_value_type(&signature.returns)
                 && function.body.iter().all(|statement| {
-                    matches!(statement, Statement::Return { .. } | Statement::If { .. })
+                    matches!(
+                        statement,
+                        Statement::Return { .. }
+                            | Statement::If { .. }
+                            | Statement::Expression { .. }
+                            | Statement::Pass(_)
+                    )
                 })
         });
         Self {
@@ -144,6 +153,7 @@ impl<'a> ProofContext<'a> {
             assumptions: Vec::new(),
             ast,
             ast_totality: Cell::new(None),
+            builtin_len,
         }
     }
 
@@ -264,7 +274,9 @@ impl<'a> ProofContext<'a> {
         if let Some(total) = self.ast_totality.get() {
             return total;
         }
-        let total = self.cache.check_ast(ast, self.function.span);
+        let total = self
+            .cache
+            .check_ast(ast, self.function.span, self.builtin_len);
         self.ast_totality.set(Some(total));
         total
     }
@@ -346,6 +358,14 @@ impl<'a> ProofContext<'a> {
             }
             _ => None,
         }
+    }
+}
+
+fn ast_value_type(kind: &Type) -> bool {
+    match kind {
+        Type::Int | Type::Bool => true,
+        Type::TupleFixed(elements) => elements.iter().all(ast_value_type),
+        _ => false,
     }
 }
 
