@@ -468,7 +468,12 @@ impl AnalysisEnvironment<'_> {
                 api_imports: self.api_imports,
                 policy: self.policy,
                 locals: BTreeMap::new(),
-                lean: lean_guard::ProofContext::new(&self.lean_proofs, function, signature),
+                lean: lean_guard::ProofContext::new(
+                    &self.lean_proofs,
+                    function,
+                    signature,
+                    !self.externals.contains_key("len"),
+                ),
                 diagnostics,
                 loop_depth: 0,
                 calls: BTreeSet::new(),
