@@ -35,10 +35,6 @@ impl FunctionAnalyzer<'_> {
         if self.validate_returns
             && self.signature.returns != Type::None
             && analysis.flows.may_fall_through()
-            && !self.lean.ast_proves_totality()
-            && !self
-                .lean
-                .ast_proves_contract(&self.signature.declared_effects)
         {
             self.diagnostics.push(Diagnostic::error(
                 "P1105",
@@ -49,31 +45,11 @@ impl FunctionAnalyzer<'_> {
             ));
             return None;
         }
-        let calls = std::mem::take(&mut self.calls);
-        let direct_origins = std::mem::take(&mut self.direct_origins);
-        let calls_self = calls.iter().any(
-            |edge| matches!(edge, CallEdge::Invoke { target, .. } if target == &self.function.name),
-        );
-        if self.signature.declared_effects.iter().next().is_none()
-            && (self.lean.totality_verified()
-                || calls_self
-                || analysis.possible_effects.iter().next().is_some())
-            && self.lean.ast_proves_totality()
-        {
-            // Lean proved this entire body evaluates normally and without a
-            // modeled external effect. Preserve dependencies for validation.
-            return Some(FunctionEffects {
-                filename: self.filename.to_owned(),
-                direct: EffectFormula::new(),
-                direct_origins: std::collections::BTreeMap::new(),
-                calls: super::call_references(calls),
-            });
-        }
         Some(FunctionEffects {
             filename: self.filename.to_owned(),
             direct: analysis.direct_effects,
-            direct_origins,
-            calls,
+            direct_origins: std::mem::take(&mut self.direct_origins),
+            calls: std::mem::take(&mut self.calls),
         })
     }
 

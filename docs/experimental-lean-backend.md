@@ -2,10 +2,13 @@
 
 Efct can use Lean 4 to prove function and module initialization contracts
 from the CPython AST. Lean checks the whole body, including which operations
-execute and which exceptions escape. The standard Python and npm packages use
-the Rust analyzer. The experimental Python build uses Rust for type checking,
-dependency validation, and conservative results when a whole-body proof is
-unavailable.
+execute and which exceptions escape. Building Python with
+`EFCT_EXPERIMENTAL_LEAN_BIN` requires a checked Lean proof for every function
+body and declared module initializer. The same requirement applies to
+`efct check`, `efct run`, and runtime certification. Unavailable or unproved bodies
+produce `P1601`. The Python build without that variable uses the Rust backend.
+Rust still performs type and dependency validation and supplies candidate
+effect bounds for inferred contracts.
 
 ## Proofs from the CPython AST
 
@@ -123,16 +126,14 @@ pinned Lean revision. Efct checks external symbol definitions for
 overrides of `len`, `range`, and built-in exceptions before using the
 corresponding models. The CPython frontend,
 the correspondence between the Lean evaluator and CPython, and runtime
-exact-type and dependency contracts are part of the trust boundary. Ordinary
-analysis handles constructs outside the AST fragment, including more general
+exact-type and dependency contracts are part of the trust boundary. Some
 recursive and higher-order calls, list rebinding in variable-length loops,
-and splitting external exception groups whose subclasses can override group methods.
-Lean can still complete a whole-body proof if it proves an unmodeled `if` arm
-is unreachable.
-Projects that define modules with the same names as modeled system modules
-use ordinary analysis to keep the module identities unambiguous.
-A project AST snapshot over
-the request budget can still use module-local proofs.
+and splitting external exception groups with dynamically dispatched methods
+are outside the Lean model. A proof can still succeed when it establishes
+that an unmodeled `if` arm is unreachable. Efct declines project proofs when
+a project module shadows a modeled system module. A project AST snapshot
+over the request budget can still use module-local proofs when those proofs
+have all the source they need.
 
 ## Build and test
 
@@ -152,11 +153,11 @@ cargo test --locked -p efct-language-python
 
 # From an active CPython 3.13 or 3.14 development environment
 maturin develop
-EFCT_TEST_LEAN=1 python -m pytest
+EFCT_TEST_LEAN=1 python -m pytest tests/integration/analyzer/test_lean_guard.py
 ```
 
-For the static baseline, unset both variables and rebuild the extension before
-running the same tests. `EFCT_TEST_LEAN` only sets the tests' expectations.
+For the Rust suite, unset both variables, rebuild the extension and run
+`python -m pytest`. `EFCT_TEST_LEAN` only sets the tests' expectations.
 
 ## Proof checking and trust
 
@@ -168,10 +169,8 @@ only `propext` and `Quot.sound` in the proof's transitive axiom set.
 
 Rust matches each structured reply to the exact request SHA-256 and the
 pinned Lean revision. Efct bounds each subprocess's output, wall time,
-thread count, memory and heartbeats, clears its environment, and reuses
-results for identical requests during module analysis. Unsupported
-expressions, inconclusive proofs and subprocess failures use the
-conservative static result.
+thread count, memory and heartbeats, and clears its environment. A missing
+AST or failed proof rejects the analysis and prevents runtime certification.
 
 The configured Lean installation and imports, source-to-obligation
 translation, existing runtime contracts, and host are trusted. Keep the Lean

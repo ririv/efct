@@ -1518,6 +1518,14 @@ private def recordFields (definition : Json) : Except String (List Json) := do
 
 -- Direct calls require an unambiguous global binding and a module layout
 -- with no executable rebinding. Efct also checks runtime dependency identity.
+private def moduleContractSpan (item : Json) : Option Json := do
+  guard ((kindOf item).toOption == some "statement")
+  let statement ← (item.getObjVal? "statement").toOption
+  guard ((kindOf statement).toOption == some "assign")
+  let #[target] ← (statement.getObjValAs? (Array Json) "targets").toOption | none
+  guard ((storedName target).toOption == some "_efct")
+  (statement.getObjVal? "span").toOption
+
 private def globalBinding (items : List Json) (sources : ModuleSources) (name : String) :
     Except String (Option Binding) := do
   let mut bindings := []
@@ -1568,9 +1576,12 @@ private def globalBinding (items : List Json) (sources : ModuleSources) (name : 
       let statement ← item.getObjVal? "statement"
       match ← kindOf statement with
       | "expression" =>
-        let value ← statement.getObjVal? "value"
-        unless (← kindOf value) == "constant" && (← kindOf (← value.getObjVal? "value")) == "str" do
-          throw "Unsupported module expression"
+        -- Declared initializers check expression statements separately. They
+        -- do not introduce a supported global binding.
+        unless items.any (fun item => (moduleContractSpan item).isSome) do
+          let value ← statement.getObjVal? "value"
+          unless (← kindOf value) == "constant" && (← kindOf (← value.getObjVal? "value")) == "str" do
+            throw "Unsupported module expression"
       | "assign" =>
         let #[target] ← statement.getObjValAs? (Array Json) "targets"
           | throw "Unsupported module assignment"
@@ -3030,13 +3041,8 @@ private def decodeProgram (payload : String) : Except String Term := do
     builtinExceptions := ← request.getObjValAs? Bool "builtin_exceptions"
   }
   let program ← if ← request.getObjValAs? Bool "module_initializer" then do
-    let contract := items.any fun item =>
-      (kindOf item).toOption == some "statement" &&
-        (item.getObjVal? "statement").toOption.any (fun stmt =>
-          (kindOf stmt).toOption == some "assign" &&
-          (stmt.getObjVal? "span").toOption == some span &&
-          (assignmentName stmt).toOption == some "_efct")
-    unless contract do throw "Expected the source module contract"
+    unless items.any (fun item => moduleContractSpan item == some span) do
+      throw "Expected the source module contract"
     decodeInitializer context items [moduleName] 16
   else do
     let functions := items.filter fun item =>

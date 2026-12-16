@@ -350,8 +350,6 @@ fn analyze_module(
         exceptions: &exceptions,
         externals: &externals,
         api_imports: &api_imports,
-        source_modules,
-        lean_proofs: lean_guard::ProofCache::new(&externals, policy, project_modules),
         policy,
     };
     let mut provisional_diagnostics = Vec::new();
@@ -385,21 +383,31 @@ fn analyze_module(
             break;
         }
     }
-    let mut bodies =
-        environment.analyze_bodies(&mut diagnostics, Some(&reachability_effects), true);
+    let lean = crate::EXPERIMENTAL_LEAN_BIN.map(|bin| {
+        lean_guard::Verifier::new(bin, &externals, policy, source_modules, project_modules)
+    });
+    let mut bodies = environment.analyze_bodies(
+        &mut diagnostics,
+        Some(&reachability_effects),
+        lean.is_none(),
+    );
     let analyzed_functions = bodies.keys().cloned().collect();
     record_python_recursive_divergence(module, &signatures, &mut bodies, &analyzed_functions);
     let valid_functions = reject_calls_to_invalid_functions(module, &bodies, &mut diagnostics);
-    let actual_effects = environment.refine_declared_effects(&mut bodies, &valid_functions);
-    verify_effect_declarations(
-        module,
-        &signatures,
-        &bodies,
-        &valid_functions,
-        &actual_effects,
-        &exceptions,
-        &mut diagnostics,
-    );
+    let inferred = infer_effect_fixed_point(&bodies, &valid_functions);
+    if let Some(lean) = lean {
+        environment.verify_lean_contracts(&lean, &valid_functions, &inferred, &mut diagnostics);
+    } else {
+        verify_effect_declarations(
+            module,
+            &signatures,
+            &bodies,
+            &valid_functions,
+            &inferred,
+            &exceptions,
+            &mut diagnostics,
+        );
+    }
 
     diagnostics.sort_by(|left, right| {
         let left_position = left.span.map(|span| {
@@ -433,20 +441,10 @@ fn analyze_module(
     }
 }
 
-fn call_references(calls: BTreeSet<CallEdge>) -> BTreeSet<CallEdge> {
-    calls
-        .into_iter()
-        .map(|edge| match edge {
-            CallEdge::Invoke { target, span, .. } => CallEdge::Reference { target, span },
-            reference @ CallEdge::Reference { .. } => reference,
-        })
-        .collect()
-}
-
 fn record_python_recursive_divergence(
     module: &Module,
     signatures: &BTreeMap<String, FunctionSignature>,
-    bodies: &mut BTreeMap<String, efct_engine::FunctionEffects>,
+    bodies: &mut BTreeMap<String, FunctionEffects>,
     valid: &BTreeSet<String>,
 ) {
     let well_founded = termination::prove_well_founded_self_calls(module, signatures, bodies);
@@ -461,72 +459,48 @@ struct AnalysisEnvironment<'a> {
     exceptions: &'a ExceptionHierarchy,
     externals: &'a BTreeMap<String, ExternalDefinition>,
     api_imports: &'a BTreeMap<String, crate::api_model::ImportBinding>,
-    source_modules: Option<&'a BTreeMap<&'a str, &'a str>>,
     policy: TrustPolicy,
-    lean_proofs: lean_guard::ProofCache<'a>,
 }
 
 impl AnalysisEnvironment<'_> {
-    fn refine_declared_effects(
+    fn verify_lean_contracts(
         &self,
-        bodies: &mut BTreeMap<String, FunctionEffects>,
+        lean: &lean_guard::Verifier<'_>,
         valid: &BTreeSet<String>,
-    ) -> BTreeMap<String, EffectFormula> {
-        let actual = infer_effect_fixed_point(bodies, valid);
-        if crate::EXPERIMENTAL_LEAN_BIN.is_none() {
-            return actual;
-        }
-        let mut refined = false;
+        inferred: &BTreeMap<String, EffectFormula>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         for function in &self.module.functions {
             if !valid.contains(&function.name) {
                 continue;
             }
             let signature = &self.signatures[&function.name];
-            let inferred = &actual[&function.name];
-            if !matches!(
-                signature.declaration,
-                FunctionDeclaration::BoundedPure(_) | FunctionDeclaration::BoundedEffects(_)
-            ) && !(matches!(signature.declaration, FunctionDeclaration::InferredPure)
-                && inferred.contains_divergence())
-            {
-                continue;
-            }
-            let covers = |effect| {
-                validation::is_covered(effect, &signature.declared_effects, self.exceptions)
+            // Inference supplies a candidate bound. Acceptance requires a
+            // whole-body proof with that bound, just as for an explicit bound.
+            let partial_bound;
+            let bound = match signature.declaration {
+                FunctionDeclaration::BoundedPure(_) | FunctionDeclaration::BoundedEffects(_) => {
+                    &signature.declared_effects
+                }
+                FunctionDeclaration::InferredEffects => &inferred[&function.name],
+                FunctionDeclaration::InferredPure => {
+                    partial_bound = inferred[&function.name]
+                        .iter()
+                        .filter(|term| matches!(term, EffectTerm::Concrete(effect) if effect.is_partial()))
+                        .cloned()
+                        .collect();
+                    &partial_bound
+                }
             };
-            if inferred.iter().all(covers) {
-                continue;
+            if let Err(error) = lean.verify(function, bound) {
+                diagnostics.push(Diagnostic::error(
+                    "P1601",
+                    self.module.filename.clone(),
+                    Some(function.span),
+                    Some(function.name.clone()),
+                    error.message(),
+                ));
             }
-            let proof = lean_guard::ProofContext::new(
-                &self.lean_proofs,
-                function,
-                signature,
-                self.source_modules,
-                self.externals,
-            );
-            if !proof.ast_proves_contract(&signature.declared_effects)
-                && !proof.ast_proves_totality()
-            {
-                continue;
-            }
-
-            // Both analyses bound the effects. Keep the inferred exceptions
-            // that the proof permits, including the more specific subclasses.
-            let body = bodies.get_mut(&function.name).expect("validated function");
-            body.direct = validation::intersect_effects(
-                inferred,
-                &signature.declared_effects,
-                self.exceptions,
-            );
-            body.direct_origins
-                .retain(|effect, _| body.direct.iter().any(|retained| retained == effect));
-            body.calls = call_references(std::mem::take(&mut body.calls));
-            refined = true;
-        }
-        if refined {
-            infer_effect_fixed_point(bodies, valid)
-        } else {
-            actual
         }
     }
 
@@ -535,7 +509,7 @@ impl AnalysisEnvironment<'_> {
         diagnostics: &mut Vec<Diagnostic>,
         known_effects: Option<&BTreeMap<String, EffectFormula>>,
         validate_returns: bool,
-    ) -> BTreeMap<String, efct_engine::FunctionEffects> {
+    ) -> BTreeMap<String, FunctionEffects> {
         let mut bodies = BTreeMap::new();
         for function in &self.module.functions {
             let Some(signature) = self.signatures.get(&function.name) else {
@@ -555,13 +529,6 @@ impl AnalysisEnvironment<'_> {
                 api_imports: self.api_imports,
                 policy: self.policy,
                 locals: BTreeMap::new(),
-                lean: lean_guard::ProofContext::new(
-                    &self.lean_proofs,
-                    function,
-                    signature,
-                    self.source_modules,
-                    self.externals,
-                ),
                 diagnostics,
                 loop_depth: 0,
                 calls: BTreeSet::new(),
@@ -595,7 +562,6 @@ struct FunctionAnalyzer<'a> {
     api_imports: &'a BTreeMap<String, crate::api_model::ImportBinding>,
     policy: TrustPolicy,
     locals: BTreeMap<String, Type>,
-    lean: lean_guard::ProofContext<'a>,
     diagnostics: &'a mut Vec<Diagnostic>,
     loop_depth: usize,
     calls: BTreeSet<CallEdge>,

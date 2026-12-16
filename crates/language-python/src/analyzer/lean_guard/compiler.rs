@@ -303,7 +303,7 @@ mod unix {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::analyzer::lean_guard::LEAN_BIN;
+    use crate::EXPERIMENTAL_LEAN_BIN;
     use crate::analyzer::lean_guard::protocol::{AST_VERSION, AstObligation};
     use efct_protocol::SourceSpan;
     use serde_json::json;
@@ -389,7 +389,9 @@ mod tests {
 
     #[test]
     fn real_lean_checks_the_decoded_ast_and_transitive_axioms() {
-        let Some(bin) = LEAN_BIN else { return };
+        let Some(bin) = EXPERIMENTAL_LEAN_BIN else {
+            return;
+        };
         let checker = AstCompiler::default();
         let request = literal_return_request();
         let limit = Duration::from_secs(20);

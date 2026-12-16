@@ -118,5 +118,5 @@ jobs:
           maturin build --locked --interpreter python --out dist
           python -m pip install --no-deps dist/efct-*.whl
 
-      - name: Run Python tests with Lean
-        run: python -m pytest
+      - name: Run Python Lean contract tests
+        run: python -m pytest tests/integration/analyzer/test_lean_guard.py

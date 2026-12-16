@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from efct import _core
 from efct.cli import main
-from efct.frontend import encode_source
+from efct.frontend import encode_source, prepare_module
 
 LEAN_ENABLED = os.environ.get("EFCT_TEST_LEAN") == "1"
 MODULE = """import efct
@@ -37,6 +37,116 @@ def calculate(x: int, y: int) -> int:
 """
 
 
+def assert_rejected(result: list[dict[str, object]], rust_message: str) -> None:
+    if LEAN_ENABLED:
+        assert any(item["code"] == "P1601" for item in result), result
+    else:
+        assert any(rust_message in str(item["message"]) for item in result), result
+
+
+@pytest.mark.parametrize("contract", ["pure()", "pure", "effects", 'effects("clock")'])
+@pytest.mark.parametrize("list_size", [2, 17], ids=["modeled", "unmodeled"])
+def test_selected_backend_is_required_for_each_function(contract: str, list_size: int) -> None:
+    items = ", ".join(map(str, range(list_size)))
+    result = diagnostics(
+        f"""import efct
+from time import time_ns
+
+@efct.{contract}
+def calculate() -> int:
+    values = [{items}]
+    return len(values){' + time_ns()' if contract.startswith('effects') else ''}
+"""
+    )
+    if LEAN_ENABLED and list_size == 17:
+        assert [(item["code"], item["function"]) for item in result] == [("P1601", "calculate")]
+    else:
+        assert result == []
+
+
+def test_selected_backend_is_required_for_module_initialization() -> None:
+    literal = "a" * 3000
+    result = diagnostics(f"import efct\n_efct = efct.pure()\nlen({literal!r})\n")
+    if LEAN_ENABLED:
+        assert [item["code"] for item in result] == ["P1601"]
+    else:
+        assert result == []
+
+
+def test_selected_lean_backend_requires_the_original_ast() -> None:
+    literal = "a" * (128 * 1024)
+    result = diagnostics(fixture(f"    return len({literal!r})"))
+    if LEAN_ENABLED:
+        assert [item["code"] for item in result] == ["P1601"]
+        assert "AST is unavailable" in str(result[0]["message"])
+    else:
+        assert result == []
+
+
+def test_failed_lean_proof_cannot_produce_runtime_plans() -> None:
+    items = ", ".join(map(str, range(17)))
+    source = fixture(f"    values = [{items}]\n    return len(values)")
+    prepared, _ = prepare_module(source.encode(), "fixture.py")
+    result = json.loads(_core.check_prepared_runtime(prepared))
+    if LEAN_ENABLED:
+        assert [item["code"] for item in result["diagnostics"]] == ["P1601"]
+        assert result["plans"] == {}
+    else:
+        assert result["diagnostics"] == []
+        assert "calculate" in result["plans"]
+
+
+def test_failed_lean_proof_blocks_certification_at_import(tmp_path: Path) -> None:
+    values = ", ".join(map(str, range(17)))
+    (tmp_path / "fixture_module.py").write_text(
+        fixture(f"    values = [{values}]\n    return len(values)"), encoding="utf-8"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from fixture_module import calculate; print(calculate(1, 2))"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if LEAN_ENABLED:
+        assert result.returncode != 0
+        assert "P1601" in result.stderr or "Lean did not produce a checked proof" in result.stderr
+        assert result.stdout == ""
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "17\n"
+
+
+def test_failed_lean_proof_blocks_project_check_and_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    values = ", ".join(map(str, range(17)))
+    script = tmp_path / "entry.py"
+    script.write_text(
+        f"""import efct
+_efct = efct.effects("console", "raise:builtins.OSError", "raise:builtins.ValueError")
+
+@efct.pure()
+def calculate() -> int:
+    values = [{values}]
+    return len(values)
+
+print(calculate())
+""",
+        encoding="utf-8",
+    )
+    assert main(["check", str(tmp_path)]) == int(LEAN_ENABLED)
+    assert ("P1601" in capsys.readouterr().out) == LEAN_ENABLED
+    assert main(["run", str(script)]) == int(LEAN_ENABLED)
+    output = capsys.readouterr().out
+    if LEAN_ENABLED:
+        assert "P1601" in output
+        assert "17" not in output.splitlines()
+    else:
+        assert output == "17\n"
+
+
 @pytest.mark.parametrize("safe", [True, False])
 def test_ast_checks_clock_results(safe: bool) -> None:
     denominator = "first * first + 1" if safe else "time_ns() - first"
@@ -53,7 +163,7 @@ def calculate(numerator: int) -> int:
     if LEAN_ENABLED and safe:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("capability", ["random", "clock"])
@@ -74,11 +184,11 @@ def calculate(numerator: int, limit: int) -> int:
 """
     )
     if capability == "clock":
-        assert any("undeclared effect random" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect random")
     elif LEAN_ENABLED:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize(("call", "mode"), [("open", "w"), ("io.open", "w"), ("io.open", "r+")])
@@ -97,11 +207,11 @@ def calculate(path: str, denominator: int) -> int:
 """
     )
     if mode == "r+":
-        assert any("undeclared effect file.read" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect file.read")
     elif LEAN_ENABLED:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize(
@@ -183,7 +293,7 @@ def test_proofs_refine_the_same_sources_only_when_enabled(body: str, diagnostic:
     if LEAN_ENABLED:
         assert result == []
     else:
-        assert any(diagnostic in str(item["message"]) for item in result)
+        assert_rejected(result, diagnostic)
 
 
 @pytest.mark.parametrize(
@@ -241,7 +351,11 @@ def test_proofs_refine_the_same_sources_only_when_enabled(body: str, diagnostic:
     ],
 )
 def test_lean_does_not_discard_reachable_or_unmodeled_behavior(body: str, diagnostic: str) -> None:
-    assert any(diagnostic in str(item["message"]) for item in diagnostics(fixture(body)))
+    result = diagnostics(fixture(body))
+    if diagnostic == "unknown_function":
+        assert any(diagnostic in str(item["message"]) for item in result)
+    else:
+        assert_rejected(result, diagnostic)
 
 
 @pytest.mark.parametrize("comparison", ["<", "<="])
@@ -258,7 +372,7 @@ def test_ast_requires_unmodeled_branches_to_be_unreachable(comparison: str) -> N
     if LEAN_ENABLED and comparison == "<":
         assert result == []
     else:
-        assert any("undeclared effect console" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect console")
 
 
 def test_cli_project_check_and_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -395,7 +509,7 @@ def calculate(x: int, y: int) -> {return_type}:
     if safe and LEAN_ENABLED:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 def test_ast_proof_survives_project_lowering_and_verified_run(
@@ -437,7 +551,7 @@ def lookup(values: tuple[int, int], index: int) -> int:
     if safe and LEAN_ENABLED:
         assert result == []
     else:
-        assert any("IndexError" in str(item["message"]) for item in result)
+        assert_rejected(result, "IndexError")
 
 
 AST_CALLS = """from efct import partial, pure
@@ -462,10 +576,7 @@ def test_ast_extended_specializes_same_module_calls() -> None:
             for item in result
         )
     unsafe = AST_CALLS.replace("y if y != 0 else 1", "y if y == 0 else 1")
-    assert any(
-        item["function"] == "calculate" and "ZeroDivisionError" in str(item["message"])
-        for item in diagnostics(unsafe)
-    )
+    assert_rejected([item for item in diagnostics(unsafe) if item["function"] == "calculate"], "ZeroDivisionError")
 
 
 def test_ast_extended_checks_even_unused_call_arguments() -> None:
@@ -479,10 +590,7 @@ def ignore(x: int) -> int:
 def caller(y: int) -> int:
     return ignore(1 // y)
 """
-    assert any(
-        item["function"] == "caller" and "ZeroDivisionError" in str(item["message"])
-        for item in diagnostics(source)
-    )
+    assert_rejected([item for item in diagnostics(source) if item["function"] == "caller"], "ZeroDivisionError")
 
 
 @pytest.mark.parametrize(("upper", "safe"), [(0, True), (2, False)])
@@ -503,7 +611,7 @@ def calculate(x: int) -> int:
     if safe and LEAN_ENABLED:
         assert result == []
     else:
-        assert any("undeclared effect console" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect console")
 
 
 @pytest.mark.skipif(not LEAN_ENABLED, reason="requires the Lean-enabled extension")
@@ -592,7 +700,7 @@ def calculate(numerator: int) -> int:
     if LEAN_ENABLED:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("safe", [True, False])
@@ -620,7 +728,7 @@ def calculate(numerator: int) -> int:
     if LEAN_ENABLED and safe:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("covered", [True, False])
@@ -644,7 +752,7 @@ def calculate() -> int:
         assert result == []
     else:
         expected = "ZeroDivisionError" if covered else "TypeError"
-        assert any(expected in str(item["message"]) for item in result)
+        assert_rejected(result, expected)
 
 
 def test_ast_keeps_external_trust_policy() -> None:
@@ -679,7 +787,7 @@ def calculate() -> int:
         [],
         "int",
     )
-    assert any("undeclared effect console" in str(item["message"]) for item in result)
+    assert_rejected(result, "undeclared effect console")
 
 
 def test_ast_does_not_replace_project_module_with_standard_model(
@@ -710,7 +818,7 @@ def calculate() -> int:
         encoding="utf-8",
     )
     assert main(["check", str(tmp_path)]) == 1
-    assert "undeclared effect console" in capsys.readouterr().out
+    assert ("P1601" if LEAN_ENABLED else "undeclared effect console") in capsys.readouterr().out
 
 
 def test_ast_extended_does_not_treat_external_len_as_builtin() -> None:
@@ -725,7 +833,7 @@ def caller(values: tuple[int, int], i: int) -> int:
         ["tuple[int, int]"],
         "int",
     )
-    assert any("undeclared effect console" in str(item["message"]) for item in result)
+    assert_rejected(result, "undeclared effect console")
 
 
 def test_ast_extended_does_not_discharge_recursive_calls() -> None:
@@ -739,9 +847,9 @@ def recurse(x: int) -> int:
 def caller(x: int) -> int:
     return recurse(x)
 """
-    assert any(
-        item["function"] == "caller" and "undeclared partial behavior diverge" in str(item["message"])
-        for item in diagnostics(source)
+    assert_rejected(
+        [item for item in diagnostics(source) if item["function"] == "caller"],
+        "undeclared partial behavior diverge",
     )
 
 
@@ -761,7 +869,7 @@ def test_ast_branch_bindings_and_augmented_assignment(zero: int) -> None:
     if LEAN_ENABLED and zero:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("limit", ["<", "<="])
@@ -777,7 +885,7 @@ def test_ast_comparison_chain_observes_assigned_index(limit: str) -> None:
     if LEAN_ENABLED and limit == "<":
         assert result == []
     else:
-        assert any("IndexError" in str(item["message"]) for item in result)
+        assert_rejected(result, "IndexError")
 
 
 @pytest.mark.parametrize("first_value", [1, 0])
@@ -799,7 +907,7 @@ def test_ast_fixed_tuple_for_loop_preserves_break_and_else(first_value: int) -> 
     if LEAN_ENABLED and first_value:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("step", [1, 0])
@@ -815,7 +923,7 @@ def test_ast_bounded_while_proves_exit_for_all_inputs(step: int) -> None:
     if LEAN_ENABLED and step:
         assert result == []
     else:
-        assert any("diverge" in str(item["message"]) for item in result)
+        assert_rejected(result, "diverge")
 
 
 def test_ast_function_with_implicit_none_proves_unreachable_console() -> None:
@@ -832,7 +940,7 @@ def check(y: int) -> None:
     if LEAN_ENABLED:
         assert result == []
     else:
-        assert any("undeclared effect console" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect console")
 
 
 @pytest.mark.parametrize("recovery_divisor", ["y + 1", "y"])
@@ -848,7 +956,7 @@ def test_ast_exception_handler_knows_division_failed(recovery_divisor: str) -> N
     if LEAN_ENABLED and recovery_divisor == "y + 1":
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 def test_ast_exception_handler_does_not_catch_other_exception_types() -> None:
@@ -860,7 +968,7 @@ def test_ast_exception_handler_does_not_catch_other_exception_types() -> None:
             "        return 0"
         )
     )
-    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+    assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("recovery", [1, 0])
@@ -881,7 +989,7 @@ def test_ast_try_retains_assignments_at_the_raising_statement(recovery: int) -> 
     if LEAN_ENABLED and recovery == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("recovery", [1, 0])
@@ -905,7 +1013,7 @@ def test_ast_finalizer_runs_after_handlers_and_before_later_code(recovery: int) 
     if LEAN_ENABLED and recovery == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("handler", ["except ZeroDivisionError:", "except Exception:"])
@@ -916,7 +1024,7 @@ def test_ast_try_handlers_do_not_catch_its_else_clause(handler: str) -> None:
             "    else:\n        return x // y"
         )
     )
-    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+    assert_rejected(result, "ZeroDivisionError")
 
 
 def test_ast_finalizer_does_not_re_evaluate_return_expressions() -> None:
@@ -929,7 +1037,7 @@ def test_ast_finalizer_does_not_re_evaluate_return_expressions() -> None:
             "        divisor = 1"
         )
     )
-    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+    assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("reraise", ["raise", "raise error"])
@@ -954,7 +1062,7 @@ def test_ast_reraises_the_active_exception_after_a_nested_handler(reraise: str) 
     if LEAN_ENABLED:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 def test_ast_finalizer_runs_on_loop_break_and_continue() -> None:
@@ -974,7 +1082,7 @@ def test_ast_finalizer_runs_on_loop_break_and_continue() -> None:
     if LEAN_ENABLED:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("guarded", [True, False])
@@ -992,7 +1100,7 @@ def test_ast_models_both_normal_and_optimized_assertions(guarded: bool) -> None:
     if LEAN_ENABLED and guarded:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("extra", [0, 1])
@@ -1009,7 +1117,7 @@ def check(values: tuple[int, ...]) -> None:
     if LEAN_ENABLED and extra == 0:
         assert result == []
     else:
-        assert any("IndexError" in str(item["message"]) for item in result)
+        assert_rejected(result, "IndexError")
 
 
 @pytest.mark.parametrize("divisor_offset", [2, 3])
@@ -1029,7 +1137,7 @@ def calculate(x: int) -> int:
     if LEAN_ENABLED and divisor_offset == 2:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 def test_ast_does_not_discard_a_list_update_in_an_unbounded_loop() -> None:
@@ -1045,7 +1153,7 @@ def calculate(x: int, count: int) -> int:
     return x // (len(values) - 2)
 """
     )
-    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+    assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("offset", [0, 1])
@@ -1070,7 +1178,7 @@ def calculate(x: int, count: int) -> int:
     if LEAN_ENABLED and offset == 0:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("offset", [0, 1])
@@ -1096,7 +1204,7 @@ def calculate(count: int) -> int:
     if LEAN_ENABLED and offset == 0:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("offset", [1, 0])
@@ -1119,7 +1227,7 @@ def calculate(count: int) -> int:
     if LEAN_ENABLED and offset == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("offset", [1, 0])
@@ -1141,7 +1249,7 @@ def calculate(count: int) -> int:
     if LEAN_ENABLED and offset == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("recovery", [0, 1])
@@ -1166,7 +1274,7 @@ def calculate(denominator: int, count: int) -> int:
     if LEAN_ENABLED and recovery == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("recovery", [0, 1])
@@ -1187,7 +1295,7 @@ def calculate(divisor: int, count: int) -> int:
     if LEAN_ENABLED and recovery == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("recovery", [0, 1])
@@ -1214,7 +1322,7 @@ def calculate(count: int) -> int:
     if LEAN_ENABLED and recovery == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])
@@ -1239,7 +1347,7 @@ def calculate(point: Point) -> Point:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])
@@ -1264,7 +1372,7 @@ def wrap(value: int) -> int:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])
@@ -1282,7 +1390,7 @@ def calculate(callback: efct.PureCallable[[int], int], value: int) -> int:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])
@@ -1303,10 +1411,14 @@ def calculate(value: int) -> int:
     return 1 // apply(square, value)
 """
     )
-    if LEAN_ENABLED and adjustment == 1:
-        assert result == []
+    if LEAN_ENABLED:
+        failed = [(item["code"], item["function"]) for item in result]
+        expected = [("P1601", "apply")]
+        if adjustment == 0:
+            expected.append(("P1601", "calculate"))
+        assert failed == expected
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("same_argument", [True, False])
@@ -1325,7 +1437,7 @@ def calculate(test: efct.PureCallable[[str], bool], text: str, divisor: int) -> 
     if LEAN_ENABLED and same_argument:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("suffix", ["x", ""])
@@ -1346,10 +1458,14 @@ def calculate(value: str) -> int:
     return 1 // (len(apply(extend, value)) - len(value))
 """
     )
-    if LEAN_ENABLED and suffix:
-        assert result == []
+    if LEAN_ENABLED:
+        failed = [(item["code"], item["function"]) for item in result]
+        expected = [("P1601", "apply")]
+        if not suffix:
+            expected.append(("P1601", "calculate"))
+        assert failed == expected
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("offset", [1, 0])
@@ -1370,7 +1486,7 @@ def calculate(
     if LEAN_ENABLED and offset == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])
@@ -1387,7 +1503,7 @@ def calculate(text: str) -> int:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("expected", ["known", "other"])
@@ -1409,7 +1525,7 @@ def calculate(value: int) -> int:
     if LEAN_ENABLED and expected == "known":
         assert result == []
     else:
-        assert any("undeclared effect console" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect console")
 
 
 @pytest.mark.parametrize("element", [1, 2])
@@ -1429,7 +1545,7 @@ def calculate(x: int) -> int:
     if LEAN_ENABLED and element == 1:
         assert result == []
     else:
-        assert any("undeclared effect console" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect console")
 
 
 @pytest.mark.parametrize("recovery", [1, 0])
@@ -1451,7 +1567,7 @@ def calculate(x: int, divisor: int, key: str) -> int:
     if LEAN_ENABLED and recovery == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])
@@ -1471,7 +1587,7 @@ def calculate(mapping: efct.FrozenMap[str, int], key: str) -> int:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, -1])
@@ -1494,7 +1610,7 @@ def calculate(x: int, value: int | None) -> int | None:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("comparison", ["<=", "<"])
@@ -1512,7 +1628,7 @@ def calculate(x: int, divisor: int) -> int:
     if LEAN_ENABLED and comparison == "<=":
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("declared", ["ConfigError", "TypeError"])
@@ -1535,7 +1651,7 @@ def calculate(number: int) -> int:
     if LEAN_ENABLED and declared == "ConfigError":
         assert result == []
     else:
-        assert any(item["code"] == "P1105" for item in result)
+        assert_rejected(result, "path that does not return a value")
 
 
 def test_ast_declared_raise_is_still_visible_to_callers() -> None:
@@ -1554,9 +1670,7 @@ def caller(x: int, divisor: int) -> int:
 """
     )
     if LEAN_ENABLED:
-        assert all(item["function"] == "caller" for item in result)
-        assert any("ValueError" in str(item["message"]) for item in result)
-        assert not any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert [(item["code"], item["function"]) for item in result] == [("P1601", "caller")]
     else:
         assert any(
             item["function"] == "calculate" and "ZeroDivisionError" in str(item["message"])
@@ -1583,11 +1697,7 @@ divide(DENOMINATOR)
     if LEAN_ENABLED and divisor == 2:
         assert result == []
     else:
-        assert any(
-            "Module initialization" in str(item["message"])
-            and "ZeroDivisionError" in str(item["message"])
-            for item in result
-        )
+        assert_rejected([item for item in result if item["function"] == "<module>"], "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("divisor", [2, 0])
@@ -1614,7 +1724,8 @@ divide({divisor})
     expected = 0 if LEAN_ENABLED and divisor == 2 else 1
     assert main(["check", str(tmp_path)]) == expected
     if expected:
-        assert "Module initialization contains undeclared partial behavior" in capsys.readouterr().out
+        expected = "P1601" if LEAN_ENABLED else "Module initialization contains undeclared partial behavior"
+        assert expected in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])
@@ -1632,7 +1743,7 @@ def calculate(value: int) -> int:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])
@@ -1661,7 +1772,7 @@ def calculate(value: int) -> int:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("offset", [0, -1])
@@ -1682,7 +1793,7 @@ def calculate(value: int) -> None:
     if LEAN_ENABLED and offset == 0:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("step", [1, 0, -1])
@@ -1706,7 +1817,7 @@ def odd(value: int) -> int:
     if LEAN_ENABLED and step == 1:
         assert result == []
     else:
-        assert any("diverge" in str(item["message"]) for item in result)
+        assert_rejected(result, "diverge")
 
 
 @pytest.mark.parametrize("offset", [0, -1])
@@ -1730,7 +1841,7 @@ def right(value: int) -> int:
     if LEAN_ENABLED and offset == 0:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("step", [3, -3])
@@ -1750,7 +1861,7 @@ def calculate(count: int) -> int:
     if LEAN_ENABLED and step == 3:
         assert result == []
     else:
-        assert any("diverge" in str(item["message"]) for item in result)
+        assert_rejected(result, "diverge")
 
 
 @pytest.mark.parametrize("extra", [0, 1])
@@ -1769,7 +1880,7 @@ def sum_values(values: tuple[int, ...]) -> int:
     if LEAN_ENABLED and extra == 0:
         assert result == []
     else:
-        assert any("IndexError" in str(item["message"]) for item in result)
+        assert_rejected(result, "IndexError")
 
 
 @pytest.mark.parametrize("step", [3, -3])
@@ -1787,7 +1898,7 @@ def calculate(total: int, count: int) -> int:
     if LEAN_ENABLED and step == 3:
         assert result == []
     else:
-        assert any("diverge" in str(item["message"]) for item in result)
+        assert_rejected(result, "diverge")
 
 
 @pytest.mark.parametrize("adjustment", [0, -1])
@@ -1806,7 +1917,7 @@ def calculate(count: int) -> int:
     if LEAN_ENABLED and adjustment == 0:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("offset", [0, 1])
@@ -1826,7 +1937,7 @@ def calculate(count: int) -> {kind}:
     if LEAN_ENABLED and offset == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 def test_ast_proves_termination_of_mutually_recursive_boolean_functions() -> None:
@@ -1849,7 +1960,7 @@ def odd(count: int) -> bool:
     if LEAN_ENABLED:
         assert result == []
     else:
-        assert any("diverge" in str(item["message"]) for item in result)
+        assert_rejected(result, "diverge")
 
 
 @pytest.mark.parametrize("recovery", [1, 0])
@@ -1872,7 +1983,7 @@ def calculate(x: int, y: int) -> int:
     if LEAN_ENABLED and recovery == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("selector", ["ConfigError", "TypeError"])
@@ -1901,7 +2012,7 @@ def calculate(x: int, y: int) -> int:
     if LEAN_ENABLED and selector == "ConfigError":
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("adjustment", [1, -1])
@@ -1926,7 +2037,7 @@ def calculate(x: int, y: int) -> int:
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("suppressed", ["ValueError", "TypeError"])
@@ -1968,7 +2079,7 @@ def check(values: tuple[int, ...]) -> None:
     if LEAN_ENABLED and offset == 1:
         assert result == []
     else:
-        assert any("undeclared effect console" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect console")
 
 
 @pytest.mark.parametrize("offset", [0, 1])
@@ -1984,7 +2095,7 @@ def test_ast_variable_length_loop_tracks_an_initialized_target_binding(offset: i
     if LEAN_ENABLED and offset == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 def test_ast_does_not_model_an_external_range_as_the_builtin() -> None:
@@ -2000,7 +2111,7 @@ def check(n: int) -> None:
         ["int"],
         "tuple[int, int]",
     )
-    assert any("undeclared effect console" in str(item["message"]) for item in result)
+    assert_rejected(result, "undeclared effect console")
 
 
 @pytest.mark.parametrize("optimization", [[], ["-O"]], ids=["normal", "optimized"])
@@ -2043,7 +2154,7 @@ def test_ast_finally_return_does_not_hide_console_effects() -> None:
     result = diagnostics(
         fixture("    try:\n        print(x)\n    finally:\n        return 0")
     )
-    assert any("undeclared effect console" in str(item["message"]) for item in result)
+    assert_rejected(result, "undeclared effect console")
 
 
 def test_ast_exception_handler_knows_tuple_index_was_out_of_bounds() -> None:
@@ -2060,7 +2171,7 @@ def test_ast_exception_handler_knows_tuple_index_was_out_of_bounds() -> None:
     if LEAN_ENABLED:
         assert result == []
     else:
-        assert any("undeclared effect console" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect console")
 
 
 @pytest.mark.skipif(not LEAN_ENABLED, reason="requires the Lean-enabled extension")
@@ -2108,7 +2219,7 @@ def calculate(data: {kind}, numerator: int) -> int:
     if LEAN_ENABLED and safe:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize(("kind", "left", "right"), [("str", '"界"', '"😀"'), ("bytes", r'b"\x00"', r'b"\xff"')])
@@ -2126,7 +2237,7 @@ def calculate(data: {kind}) -> {kind}:
     if LEAN_ENABLED:
         assert result == []
     else:
-        assert any("undeclared effect console" in str(item["message"]) for item in result)
+        assert_rejected(result, "undeclared effect console")
 
 
 @pytest.mark.parametrize("endpoint", ["<", "<="])
@@ -2147,7 +2258,7 @@ def lookup(values: tuple[{element}, ...], index: int) -> {element}:
     if LEAN_ENABLED and endpoint == "<":
         assert result == []
     else:
-        assert any("IndexError" in str(item["message"]) for item in result)
+        assert_rejected(result, "IndexError")
 
 
 @pytest.mark.skipif(not LEAN_ENABLED, reason="requires the Lean-enabled extension")
@@ -2195,7 +2306,7 @@ def test_ast_proves_nonzero_square_formed_by_local_assignment(adjustment: int) -
     if LEAN_ENABLED and adjustment == 1:
         assert result == []
     else:
-        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+        assert_rejected(result, "ZeroDivisionError")
 
 
 @pytest.mark.parametrize("alias", ["from arithmetic import divide as quotient", "import arithmetic as lib"])
@@ -2245,4 +2356,4 @@ print(calculate(7, -3), calculate(7, 0))
         assert main(["run", str(runner)]) == 0
         assert capsys.readouterr().out == "-3 7\n"
     else:
-        assert "ZeroDivisionError" in report
+        assert ("P1601" if LEAN_ENABLED else "ZeroDivisionError") in report
