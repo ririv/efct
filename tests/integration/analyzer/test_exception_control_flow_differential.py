@@ -10,6 +10,8 @@ import pytest
 from efct import _core
 from efct.frontend import encode_source
 
+from tests.proof_backend import LEAN_ENABLED, assert_lean_unproved
+
 _RUN_PROBE = """\
 import ast
 import importlib
@@ -17,8 +19,16 @@ import sys
 
 module = importlib.import_module("case_module")
 arguments = ast.literal_eval(sys.argv[1])
+def probe():
+    if sys.argv[2] == "ambient":
+        try:
+            raise OSError("caller")
+        except OSError:
+            return module.probe(*arguments)
+    return module.probe(*arguments)
+
 try:
-    result = module.probe(*arguments)
+    result = probe()
 except BaseException as error:
     exception_name = f"{type(error).__module__}.{type(error).__qualname__}"
     print(f"exception|{exception_name}|{error}")
@@ -36,6 +46,9 @@ def _run_probe(
     tmp_path: Path,
     source: str,
     arguments: tuple[object, ...],
+    *,
+    optimized: bool = False,
+    ambient_exception: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     (tmp_path / "case_module.py").write_text(source, encoding="utf-8")
     environment = os.environ.copy()
@@ -45,8 +58,10 @@ def _run_probe(
         if not existing_path
         else f"{tmp_path}{os.pathsep}{existing_path}"
     )
+    flags = ["-O"] if optimized else []
+    mode = "ambient" if ambient_exception else "ordinary"
     return subprocess.run(
-        [sys.executable, "-c", _RUN_PROBE, repr(arguments)],
+        [sys.executable, *flags, "-c", _RUN_PROBE, repr(arguments), mode],
         check=False,
         capture_output=True,
         text=True,
@@ -70,22 +85,6 @@ def probe() -> None:
             (),
             "exception|builtins.ValueError|body",
             id="pending-body-exception",
-        ),
-        pytest.param(
-            """import efct
-
-@efct.pure(efct.partial.Raise(RuntimeError))
-def probe() -> None:
-    try:
-        raise ValueError("handled")
-    except ValueError:
-        pass
-    finally:
-        raise
-""",
-            (),
-            "exception|builtins.RuntimeError|No active exception to reraise",
-            id="handled-exception-is-not-current-in-finally",
         ),
         pytest.param(
             """import efct
@@ -186,20 +185,6 @@ def probe() -> int:
         pytest.param(
             """import efct
 
-@efct.pure(efct.partial.Raise(AssertionError))
-def probe() -> None:
-    try:
-        raise ValueError("body")
-    finally:
-        assert False, "cleanup"
-""",
-            (),
-            "exception|builtins.AssertionError|cleanup",
-            id="false-assertion-overrides",
-        ),
-        pytest.param(
-            """import efct
-
 @efct.pure(efct.partial.Raise(ValueError))
 def probe() -> None:
     try:
@@ -210,20 +195,6 @@ def probe() -> None:
             (),
             "exception|builtins.ValueError|body",
             id="true-assertion-preserves",
-        ),
-        pytest.param(
-            """import efct
-
-@efct.pure(efct.partial.Raise(IndexError))
-def probe() -> None:
-    try:
-        raise ValueError("body")
-    finally:
-        assert False, ("message",)[1]
-""",
-            (),
-            "exception|builtins.IndexError|tuple index out of range",
-            id="assertion-message-fails-first",
         ),
         pytest.param(
             """import efct
@@ -577,3 +548,62 @@ def test_analyzer_matches_cpython_exception_control_flow(
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == expected
+
+
+def test_finally_after_a_handled_exception_can_reraise_the_callers_exception(tmp_path: Path) -> None:
+    body = """def probe() -> None:
+    try:
+        raise ValueError("handled")
+    except ValueError:
+        pass
+    finally:
+        raise
+"""
+    source = "import efct\n\n@efct.pure(efct.partial.Raise(RuntimeError))\n" + body
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "probe")
+    else:
+        assert _diagnostics(source) == []
+
+    # Execute the raw body to inspect CPython, independently of certification.
+    ordinary = _run_probe(tmp_path, body, ())
+    ambient = _run_probe(tmp_path, body, (), ambient_exception=True)
+    assert ordinary.returncode == ambient.returncode == 0, (ordinary.stderr, ambient.stderr)
+    assert ordinary.stdout.strip() == "exception|builtins.RuntimeError|No active exception to reraise"
+    assert ambient.stdout.strip() == "exception|builtins.OSError|caller"
+
+
+@pytest.mark.parametrize(
+    ("message", "cleanup_failure", "expected"),
+    [
+        ('"cleanup"', "AssertionError", "exception|builtins.AssertionError|cleanup"),
+        ('("message",)[1]', "IndexError", "exception|builtins.IndexError|tuple index out of range"),
+    ],
+)
+def test_finally_assertion_preserves_pending_exception_when_optimized(
+    tmp_path: Path, message: str, cleanup_failure: str, expected: str
+) -> None:
+    body = f"""def probe() -> None:
+    try:
+        raise ValueError("body")
+    finally:
+        assert False, {message}
+"""
+    source = f"import efct\n\n@efct.pure(efct.partial.Raise({cleanup_failure}))\n" + body
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "probe")
+        widened = (
+            f"import efct\n\n@efct.pure(efct.partial.Raise({cleanup_failure}), "
+            "efct.partial.Raise(ValueError))\n" + body
+        )
+        ordinary = _run_probe(tmp_path, widened, ())
+        optimized = _run_probe(tmp_path, widened, (), optimized=True)
+    else:
+        assert _diagnostics(source) == []
+        ordinary = _run_probe(tmp_path, source, ())
+        # Observe the optimized exception from the raw CPython body.
+        optimized = _run_probe(tmp_path, body, (), optimized=True)
+
+    assert ordinary.returncode == optimized.returncode == 0, (ordinary.stderr, optimized.stderr)
+    assert ordinary.stdout.strip() == expected
+    assert optimized.stdout.strip() == "exception|builtins.ValueError|body"

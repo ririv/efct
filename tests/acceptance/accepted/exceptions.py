@@ -147,17 +147,14 @@ def recover_finally_rethrow() -> str:
 
 
 @efct.pure(efct.partial.Raise(RuntimeError))
-def raise_without_current_exception() -> None:
-    try:
-        pass
-    finally:
-        raise
+def raise_runtime_error() -> None:
+    raise RuntimeError("recovery required")
 
 
 @efct.pure()
-def recover_missing_current_exception() -> str:
+def recover_runtime_error() -> str:
     try:
-        raise_without_current_exception()
+        raise_runtime_error()
     except RuntimeError as error:
         return str(error)
     return "missing"

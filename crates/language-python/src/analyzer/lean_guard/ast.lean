@@ -184,6 +184,7 @@ structure Inputs where
   textMethod : TextMethod → List Nat → List Nat
   callableResult : Nat → List CallbackData → SymbolicValues
   assertionsEnabled : Bool
+  recursionFuel : Nat
   externalResponse : ExecutionPath → Nat
   externalValues : ExecutionPath → SymbolicValues
   externalExceptionMatches : ExecutionPath → List (String × String)
@@ -239,7 +240,7 @@ inductive Term where
   | leaveLoop (continuation : Term)
   | callRecursive (result : Kind) (arguments : Term)
   | recursion (result : Kind) (firstSlot count index : Nat) (ascending : Bool) (phases : Nat)
-      (arguments body : Term)
+      (usePrefix : Bool) (arguments body : Term)
   | slot (index : Nat)
   | bind (index : Nat) (argument body : Term)
   | sequence (first next : Term)
@@ -569,6 +570,10 @@ theorem bindOk (value : α) (next : α → Eval β) : (Except.ok value).bind nex
 theorem bindError (failure : Failure) (next : α → Eval β) :
     (Except.error failure).bind next = .error failure := rfl
 
+theorem bindAssoc (action : Eval α) (next : α → Eval β) (after : β → Eval γ) :
+    (action.bind next).bind after = action.bind (fun value => (next value).bind after) := by
+  cases action <;> rfl
+
 theorem attemptOk (success : α → Eval β) (handler : ExceptionKind → Eval β) (value : α) :
     Eval.attempt success handler (.ok value) = success value := rfl
 
@@ -714,6 +719,116 @@ theorem recurseCompleted [Inhabited α]
     rw [Eval.recurse, agrees]
     exact stepSafe arguments oracle
 
+-- Every finite depth is checked. Exhausting this depth represents an
+-- unfinished execution, so only a contract permitting divergence can use it.
+def Eval.recursePrefix (step : RecursiveCall α σ → RecursiveCall α σ) : Nat → RecursiveCall α σ
+  | 0, _ => .error .diverged
+  | depth + 1, frame => step (recursePrefix step depth) frame
+
+def Eval.prefixOracle (finished : Bool) (result : Int) : Eval Int :=
+  if finished then .ok result else .error .diverged
+
+def Eval.prefixSafe : Eval Int → Bool
+  | .ok _ | .error .diverged => true
+  | _ => false
+
+theorem prefixSafeIf (condition : Prop) [Decidable condition] (yes no : Eval Int) :
+    Eval.prefixSafe (if condition then yes else no) =
+      (if condition then yes.prefixSafe else no.prefixSafe) := by
+  by_cases holds : condition <;> simp [holds]
+
+theorem prefixSafeOk (result : Int) : Eval.prefixSafe (.ok result) = true := rfl
+
+theorem prefixSafeDiverged : Eval.prefixSafe (.error .diverged) = true := rfl
+
+theorem recursePrefixSafe (step : RecursiveCall Int → RecursiveCall Int)
+    (stepSafe : ∀ frame (finished : RecursiveFrame → Bool) (result : RecursiveFrame → Int),
+      (step (fun child => Eval.prefixOracle (finished child) (result child)) frame).prefixSafe = true)
+    (depth : Nat) (frame : RecursiveFrame) :
+    (Eval.recursePrefix step depth frame).prefixSafe = true := by
+  induction depth generalizing frame with
+  | zero => rfl
+  | succ depth previous =>
+    have agrees : Eval.recursePrefix step depth = fun child =>
+        Eval.prefixOracle ((Eval.recursePrefix step depth child).completed)
+          ((Eval.recursePrefix step depth child).toOption.getD 0) := by
+      funext child
+      have safe := previous child
+      cases result : Eval.recursePrefix step depth child with
+      | ok value => simp [Eval.prefixOracle, Eval.completed, Except.toOption]
+      | error failure =>
+        cases failure <;> simp_all [Eval.prefixOracle, Eval.prefixSafe, Eval.completed]
+    rw [Eval.recursePrefix, agrees]
+    exact stepSafe frame _ _
+
+def Eval.raisingPrefixOracle (raised finished : Bool) (result : Int)
+    (exception : ExceptionKind) : Eval Int :=
+  if raised then .error (.raised exception) else Eval.prefixOracle finished result
+
+def Eval.prefixAllows (allowed : ExceptionKind → Bool) : Eval Int → Bool
+  | .error (.raised kind) => allowed kind
+  | outcome => outcome.prefixSafe
+
+theorem prefixAllowsIf (allowed : ExceptionKind → Bool) (condition : Prop) [Decidable condition]
+    (yes no : Eval Int) :
+    Eval.prefixAllows allowed (if condition then yes else no) =
+      (if condition then yes.prefixAllows allowed else no.prefixAllows allowed) := by
+  by_cases holds : condition <;> simp [holds]
+
+theorem prefixAllowsOk (allowed : ExceptionKind → Bool) (result : Int) :
+    Eval.prefixAllows allowed (.ok result) = true := rfl
+
+theorem prefixAllowsDiverged (allowed : ExceptionKind → Bool) :
+    Eval.prefixAllows allowed (.error .diverged) = true := rfl
+
+theorem prefixAllowsRaised (allowed : ExceptionKind → Bool) (kind : ExceptionKind) :
+    Eval.prefixAllows allowed (.error (.raised kind)) = allowed kind := rfl
+
+def Eval.prefixRaised : Eval Int → Bool
+  | .error (.raised _) => true
+  | _ => false
+
+def Eval.prefixException : Eval Int → ExceptionKind
+  | .error (.raised kind) => kind
+  | _ => .runtime
+
+theorem recursePrefixAllows (step : RecursiveCall Int → RecursiveCall Int)
+    (allowed : ExceptionKind → Bool)
+    (stepSafe : ∀ frame (raised finished : RecursiveFrame → Bool) (result : RecursiveFrame → Int)
+      (exception : RecursiveFrame → ExceptionKind),
+      (∀ child, raised child = true → allowed (exception child) = true) →
+      (step (fun child => Eval.raisingPrefixOracle
+        (raised child) (finished child) (result child) (exception child)) frame).prefixAllows allowed = true)
+    (depth : Nat) (frame : RecursiveFrame) :
+    (Eval.recursePrefix step depth frame).prefixAllows allowed = true := by
+  induction depth generalizing frame with
+  | zero => rfl
+  | succ depth previous =>
+    let childResult := Eval.recursePrefix step depth
+    have agrees : childResult = fun child => Eval.raisingPrefixOracle
+        (childResult child).prefixRaised (childResult child).completed
+        ((childResult child).toOption.getD 0) (childResult child).prefixException := by
+      funext child
+      have safe := previous child
+      change (childResult child).prefixAllows allowed = true at safe
+      cases result : childResult child with
+      | ok _ => rfl
+      | error failure =>
+        cases failure <;> first | rfl | simp [result, Eval.prefixAllows, Eval.prefixSafe] at safe
+    rw [Eval.recursePrefix]
+    change (step childResult frame).prefixAllows allowed = true
+    rw [agrees]
+    apply stepSafe
+    intro child raised
+    have safe := previous child
+    change (childResult child).prefixAllows allowed = true at safe
+    cases result : childResult child with
+    | ok _ => simp [result, Eval.prefixRaised] at raised
+    | error failure =>
+      cases failure with
+      | raised kind => simpa [result, Eval.prefixException, Eval.prefixAllows] using safe
+      | _ => simp [result, Eval.prefixRaised] at raised
+
 def recursiveResult (kind : Kind) (result : Int) : Value :=
   match kind with
   | .bool => .bool (result != 0)
@@ -724,6 +839,69 @@ def Eval.runRecursion (step : RecursiveCall Int → RecursiveCall Int) (measure 
     (arguments : RecursiveFrame) (resultKind : Kind) : Eval Value :=
   (recurse step measure (measure arguments + 1) arguments).bind fun result =>
     .ok (recursiveResult resultKind result)
+
+def Eval.runRecursionPrefix (step : RecursiveCall Int → RecursiveCall Int)
+    (depth : Nat) (frame : RecursiveFrame) (kind : Kind) : Eval Value :=
+  (recursePrefix step (depth + 1) frame).bind fun result => .ok (recursiveResult kind result)
+
+theorem completedRecursionPrefixAttempt (step : RecursiveCall Int → RecursiveCall Int)
+    (depth : Nat) (frame : RecursiveFrame) (kind : Kind) (variables : List String)
+    (next : Value → Eval Value) (handler : ExceptionKind → Eval Value)
+    (stepSafe : ∀ frame (finished : RecursiveFrame → Bool) (result : RecursiveFrame → Int),
+      (step (fun child => Eval.prefixOracle (finished child) (result child)) frame).prefixSafe = true)
+    (done : ∀ result, ((next (recursiveResult kind result)).permitDivergence true variables).completed = true) :
+    ((Eval.attempt next handler (Eval.runRecursionPrefix step depth frame kind)).permitDivergence true variables).completed = true := by
+  unfold Eval.runRecursionPrefix
+  have safe := recursePrefixSafe step stepSafe (depth + 1) frame
+  cases outcome : Eval.recursePrefix step (depth + 1) frame with
+  | ok value => exact done value
+  | error failure =>
+    cases failure <;> simp_all [Eval.prefixSafe, Eval.permitDivergence, Eval.attempt, bindError, Eval.completed]
+
+theorem completedRecursionPrefixRaises (step : RecursiveCall Int → RecursiveCall Int)
+    (depth : Nat) (frame : RecursiveFrame) (kind : Kind) (variables : List String)
+    (allowed : ExceptionKind → Bool)
+    (stepSafe : ∀ frame (raised finished : RecursiveFrame → Bool) (result : RecursiveFrame → Int)
+      (exception : RecursiveFrame → ExceptionKind),
+      (∀ child, raised child = true → allowed (exception child) = true) →
+      (step (fun child => Eval.raisingPrefixOracle
+        (raised child) (finished child) (result child) (exception child)) frame).prefixAllows allowed = true) :
+    ((Eval.attempt Except.ok
+        (fun kind => if allowed kind then .ok .unit else .error (.raised kind))
+        (Eval.runRecursionPrefix step depth frame kind)).permitDivergence true variables).completed = true := by
+  unfold Eval.runRecursionPrefix
+  have safe := recursePrefixAllows step allowed stepSafe (depth + 1) frame
+  cases outcome : Eval.recursePrefix step (depth + 1) frame with
+  | ok value => rfl
+  | error failure =>
+    cases failure <;> simp_all [Eval.prefixAllows, Eval.prefixSafe, Eval.permitDivergence, Eval.attempt,
+      bindError, Eval.completed]
+
+theorem completedRecursionPrefixBind (step : RecursiveCall Int → RecursiveCall Int)
+    (depth : Nat) (frame : RecursiveFrame) (kind : Kind) (variables : List String)
+    (next : Value → Eval Value)
+    (stepSafe : ∀ frame (finished : RecursiveFrame → Bool) (result : RecursiveFrame → Int),
+      (step (fun child => Eval.prefixOracle (finished child) (result child)) frame).prefixSafe = true)
+    (done : ∀ result, ((next (recursiveResult kind result)).permitDivergence true variables).completed = true) :
+    (Eval.permitDivergence true variables ((Eval.runRecursionPrefix step depth frame kind).bind next)).completed = true := by
+  unfold Eval.runRecursionPrefix
+  have safe := recursePrefixSafe step stepSafe (depth + 1) frame
+  cases outcome : Eval.recursePrefix step (depth + 1) frame with
+  | ok value => exact done value
+  | error failure =>
+    cases failure <;> simp_all [Eval.prefixSafe, Eval.permitDivergence, bindError, Eval.completed]
+
+theorem completedRecursionPrefix (step : RecursiveCall Int → RecursiveCall Int)
+    (depth : Nat) (frame : RecursiveFrame) (kind : Kind) (variables : List String)
+    (stepSafe : ∀ frame (finished : RecursiveFrame → Bool) (result : RecursiveFrame → Int),
+      (step (fun child => Eval.prefixOracle (finished child) (result child)) frame).prefixSafe = true) :
+    ((Eval.runRecursionPrefix step depth frame kind).permitDivergence true variables).completed = true := by
+  unfold Eval.runRecursionPrefix
+  have safe := recursePrefixSafe step stepSafe (depth + 1) frame
+  cases outcome : Eval.recursePrefix step (depth + 1) frame with
+  | ok value => rfl
+  | error failure =>
+    cases failure <;> simp_all [Eval.prefixSafe, Eval.permitDivergence, bindError, Eval.completed]
 
 theorem completedRecursionBind (step : RecursiveCall Int → RecursiveCall Int) (measure : RecursiveFrame → Nat)
     (arguments : RecursiveFrame) (resultKind : Kind) (next : Value → Eval α)
@@ -1051,12 +1229,13 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
       ((arguments.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun arguments =>
         (integers arguments).bind fun args =>
           (recursiveCall (args, 1 :: path)).bind fun value => .ok (recursiveResult resultKind value)
-  | .recursion resultKind firstSlot count index ascending phases arguments body =>
+  | .recursion resultKind firstSlot count index ascending phases usePrefix arguments body =>
       ((arguments.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun arguments =>
         (integers arguments).bind fun args =>
           let step := fun call (frame : RecursiveFrame) =>
             (body.eval input (recursiveLocals locals firstSlot count frame.1) call frame.2).bind Value.asInt
-          Eval.runRecursion step (fun frame => recursionMeasure index ascending phases frame.1)
+          if usePrefix then Eval.runRecursionPrefix step input.recursionFuel (args, 1 :: path) resultKind
+          else Eval.runRecursion step (fun frame => recursionMeasure index ascending phases frame.1)
             (args, 1 :: path) resultKind
   | .slot index => locals index
   | .bind index argument body =>
@@ -1735,6 +1914,7 @@ private structure Context where
   builtinFrozenSet : Bool
   builtinRange : Bool
   builtinExceptions : Bool
+  recursionPrefix : Bool
   currentException : Option Nat := none
   recursive : Bool := false
   recursiveGroup : List ((String × String) × Nat) := []
@@ -2353,7 +2533,7 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let body := match ranking with
       | some (index, ascending) =>
         let arguments := (List.range formals.length).map (fun index => Term.slot (firstSlot + index))
-        Term.recursion kind firstSlot formals.length index ascending 0 (tupleTerms arguments)
+        Term.recursion kind firstSlot formals.length index ascending 0 context.recursionPrefix (tupleTerms arguments)
           (encodeRecursiveResult kind body)
       | none => body
     return (.pureCallable (formals.map Prod.snd) kind, .function firstSlot formals.length body)
@@ -2582,7 +2762,7 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
         return (kind, program)
     let (body, ranking) ← decodeCallee context key items records function formals firstSlot kind fuel
     if let some (index, ascending) := ranking then
-      return (kind, .recursion kind firstSlot formals.length index ascending 0 (tupleTerms arguments)
+      return (kind, .recursion kind firstSlot formals.length index ascending 0 context.recursionPrefix (tupleTerms arguments)
         (encodeRecursiveResult kind body))
     let program := arguments.zipIdx.foldr (fun (arg, index) body =>
       Term.bind (firstSlot + index) arg body) body
@@ -2627,7 +2807,7 @@ private partial def decodeMutual (entry : RecursionMember) (firstSlot : Nat)
   -- default arm extends the step to arbitrary frames in the induction.
   let dispatch := bodies.foldr (fun (phase, body) rest =>
     .branch (.compare .equal (.slot firstSlot) (.integer (Int.ofNat phase))) body rest) (.integer 0)
-  return some (.recursion entry.result firstSlot (width + 1) index ascending ordered.length
+  return some (.recursion entry.result firstSlot (width + 1) index ascending ordered.length entry.scope.recursionPrefix
     (tupleTerms (.integer (Int.ofNat initial) :: arguments)) dispatch)
 
 private partial def decodeCallee (context : Context) (key : String × String)
@@ -2805,8 +2985,13 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
       (condition.getObjVal? "value").toOption.any (fun value =>
         (kindOf value).toOption == some "bool" &&
         (value.getObjValAs? Bool "value").toOption == some true)
-    if literalTrue && body.all (fun stmt => (kindOf stmt).toOption.any (["pass", "continue"].contains ·)) then
-      return .diverge
+    if body.all (fun stmt => (kindOf stmt).toOption.any (["pass", "continue"].contains ·)) then
+      if literalTrue then return .diverge
+      -- Loading an exact local boolean has no side effects. A body with
+      -- only pass/continue cannot change that value or leave the loop.
+      if let .ok name := loadedName condition then
+        if let some (.bool, test) := context.symbols.lookup name then
+          return .branch test .diverge (← exhausted context fuel)
     if let some (name, ascending, boundary) := whileRanking 32 condition then
       let compiled := decodeRankedWhile context kind fuel body condition name ascending boundary
         flow next exhausted
@@ -3130,7 +3315,7 @@ end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 17 do
+  unless (← request.getObjValAs? Nat "version") == 18 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"
@@ -3144,6 +3329,9 @@ private def decodeProgram (payload : String) : Except String Term := do
     registeredSymbols := ← request.getObjValAs? (List String) "registered_symbols"
   }
   let records ← recordKinds moduleName items sources
+  let allowDivergence ← request.getObjValAs? Bool "allow_divergence"
+  let recursionPrefix ← request.getObjValAs? Bool "recursion_prefix"
+  if recursionPrefix && !allowDivergence then throw "A finite prefix requires divergence permission"
   let effectVariables ← request.getObjValAs? (List String) "allowed_effect_variables"
   let context : Context := {
     moduleName
@@ -3154,6 +3342,7 @@ private def decodeProgram (payload : String) : Except String Term := do
     localNames := []
     nextSlot := 16
     activeFunctions := []
+    recursionPrefix
     builtinLen := ← request.getObjValAs? Bool "builtin_len"
     builtinSum := ← request.getObjValAs? Bool "builtin_sum"
     builtinStr := ← request.getObjValAs? Bool "builtin_str"
@@ -3203,7 +3392,7 @@ private def decodeProgram (payload : String) : Except String Term := do
       let body ← decodeBlock scope kind 32 body (functionExit kind)
       match ranking with
       | some (index, ascending) =>
-        pure (.recursion kind 0 formals.length index ascending 0 (tupleTerms arguments)
+        pure (.recursion kind 0 formals.length index ascending 0 context.recursionPrefix (tupleTerms arguments)
           (encodeRecursiveResult kind body))
       | none => pure body
   let ordinary ← request.getObjValAs? (List String) "allowed_raises"
@@ -3211,7 +3400,6 @@ private def decodeProgram (payload : String) : Except String Term := do
   let program ← if ordinary.isEmpty && groups.isEmpty && effectVariables.isEmpty then pure program else
     pure (.allowRaises (← ordinary.mapM (contractException context))
       (← groups.mapM (contractException context)) effectVariables program)
-  let allowDivergence ← request.getObjValAs? Bool "allow_divergence"
   if allowDivergence || !effectVariables.isEmpty then return .allowDivergence allowDivergence effectVariables program
   return program
 

@@ -26,12 +26,17 @@ theorem efct_ast_total : EfctAst.Total efct_ast_program := by
       | apply EfctAst.completedRecursion <;> intros <;> (try efct_ast_simplify)
       | apply EfctAst.completedRecursionBind <;> intros <;> (try efct_ast_simplify)
       | apply EfctAst.completedRecursionAttempt <;> intros <;> (try efct_ast_simplify)
+      | apply EfctAst.completedRecursionPrefix <;> intros <;> (try efct_ast_simplify)
+      | apply EfctAst.completedRecursionPrefixBind <;> intros <;> (try efct_ast_simplify)
+      | apply EfctAst.completedRecursionPrefixRaises <;> intros <;> (try efct_ast_simplify)
+      | apply EfctAst.completedRecursionPrefixAttempt <;> intros <;> (try efct_ast_simplify)
       | apply EfctAst.completedLoopBind <;> intros <;> (try efct_ast_simplify)
       | apply EfctAst.completedFoldBind <;> intros <;> (try efct_ast_simplify)
       | apply EfctAst.completedIterationBind <;> intros
       | apply EfctAst.completedIterationAttempt <;> intros
       | split <;> (try simp only [Decidable.not_not] at *) <;>
-        (first | rfl | (try simp only [EfctAst.completedOk, EfctAst.completedError, if_pos, if_neg, *]))
+        (first | rfl | (try simp only [EfctAst.completedOk, EfctAst.completedError, EfctAst.prefixSafeOk, EfctAst.prefixSafeDiverged, if_pos, if_neg, *]))
+      | solve_by_elim
       | rfl
       | contradiction
       | omega
@@ -354,6 +359,7 @@ mod tests {
             allowed_external: &[],
             allowed_effect_variables: &[],
             allow_divergence: false,
+            recursion_prefix: false,
             allowed_raises: &[],
             allowed_group_leaves: &[],
             registered_symbols: &[],

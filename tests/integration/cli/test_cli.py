@@ -6,6 +6,8 @@ import efct
 import pytest
 from efct.cli import main
 
+from tests.proof_backend import LEAN_ENABLED, LEAN_UNPROVED, assert_lean_unproved
+
 
 def test_version_reports_the_distribution_version(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exit_info:
@@ -111,7 +113,8 @@ print("must not execute")
 
     assert main(["run", str(source)]) == 1
     output = capsys.readouterr().out
-    assert "Module initialization contains undeclared effect console" in output
+    message = LEAN_UNPROVED if LEAN_ENABLED else "Module initialization contains undeclared effect console"
+    assert message in output
     assert "must not execute\n" not in output
 
 
@@ -139,7 +142,8 @@ _efct = efct.pure
 
     assert main(["run", str(entry)]) == 1
     output = capsys.readouterr().out
-    assert "Module initialization contains undeclared effect console" in output
+    message = LEAN_UNPROVED if LEAN_ENABLED else "Module initialization contains undeclared effect console"
+    assert message in output
     assert "dependency executed\n" not in output
 
 
@@ -250,11 +254,12 @@ _efct = efct.pure
 
     assert main(["run", str(entry)]) == 1
     output = capsys.readouterr().out
-    assert "Module initialization contains undeclared effect console" in output
+    message = LEAN_UNPROVED if LEAN_ENABLED else "Module initialization contains undeclared effect console"
+    assert message in output
     assert "package executed\n" not in output
 
 
-def test_effect_diagnostic_text_points_to_specific_call(
+def test_effect_diagnostic_text_points_to_the_rejected_source(
     tmp_path: Path,
     capsys: object,
 ) -> None:
@@ -272,9 +277,12 @@ def bad(value: int) -> int:
 
     assert main(["check", str(source)]) == 1
     output = capsys.readouterr().out
-    assert f"{source}:5:5" in output
-    assert "Call builtins.print" in output
-    assert "Effect source:" in output
+    if LEAN_ENABLED:
+        assert output.splitlines() == [f"P1601 {source}:4:1", LEAN_UNPROVED]
+    else:
+        assert f"{source}:5:5" in output
+        assert "Call builtins.print" in output
+        assert "Effect source:" in output
 
 
 def test_json_contains_byte_and_user_visible_locations(
@@ -767,6 +775,9 @@ def bad(value: int) -> int:
 
     assert main(["check", str(tmp_path), "--format=json"]) == 1
     output = json.loads(capsys.readouterr().out)
+    if LEAN_ENABLED:
+        assert_lean_unproved(output["diagnostics"], "app.bad")
+        return
     diagnostic = next(item for item in output["diagnostics"] if item["code"] == "P1001")
     assert diagnostic["trace"] == ["app.bad", "output.show", "console"]
     assert [frame["function"] for frame in diagnostic["effect_trace"]] == [
@@ -810,6 +821,9 @@ def run(value: int) -> int:
 
     assert main(["check", str(tmp_path), "--format=json"]) == 1
     output = json.loads(capsys.readouterr().out)
+    if LEAN_ENABLED:
+        assert_lean_unproved(output["diagnostics"], "app.run")
+        return
     diagnostic = next(item for item in output["diagnostics"] if item["code"] == "P1001")
     assert diagnostic["message"] == (
         "Function app.run contains undeclared partial behavior diverge"

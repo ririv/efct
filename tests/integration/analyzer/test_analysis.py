@@ -3,6 +3,8 @@ import json
 from efct import _core
 from efct.frontend import encode_source
 
+from tests.proof_backend import LEAN_ENABLED, assert_lean_unproved
+
 
 def _diagnostics(source: str) -> list[dict[str, object]]:
     encoded = encode_source(source.encode("utf-8"), "fixture.py")
@@ -139,6 +141,10 @@ def reject(value: int) -> int:
     return value
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reject")
+        return
+
     diagnostic = next(item for item in _diagnostics(source) if item["code"] == "P1001")
     assert diagnostic["message"] == (
         "Function reject contains undeclared partial behavior raise:builtins.ValueError"
@@ -264,6 +270,10 @@ _efct = efct.pure
 print("not pure")
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "<module>")
+        return
+
     diagnostic = next(item for item in _diagnostics(source) if item["code"] == "P1001")
     assert diagnostic["message"] == "Module initialization contains undeclared effect console"
     assert diagnostic["span"]["start_line"] == 4
@@ -327,6 +337,10 @@ def bad(value: int) -> int:
     print(value)
     return value
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "bad")
+        return
 
     diagnostic = next(item for item in _diagnostics(source) if item["code"] == "P1001")
     assert diagnostic["span"] == {
@@ -452,6 +466,10 @@ def bad(value: int) -> int:
     return value
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "bad")
+        return
+
     diagnostics = _diagnostics(source)
     assert any(item["code"] == "P1001" and "console" in str(item["message"]) for item in diagnostics)
 
@@ -467,6 +485,10 @@ def declared_but_unused(value: int) -> int:
 def caller(value: int) -> int:
     return declared_but_unused(value)
 """
+
+    if LEAN_ENABLED:
+        assert _diagnostics(source) == []
+        return
 
     diagnostics = _diagnostics(source)
     assert not any(item["severity"] == "Error" for item in diagnostics)
@@ -502,6 +524,10 @@ def bad(value: int) -> int:
     middle(value)
     return value
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "bad")
+        return
 
     diagnostic = next(item for item in _diagnostics(source) if item["code"] == "P1001")
     assert diagnostic["trace"] == ["bad", "middle", "show", "console"]
@@ -599,6 +625,10 @@ def recover(message: str) -> int:
     return 1
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reject", "recover")
+        return
+
     diagnostics = _diagnostics(source)
     assert any(item["code"] == "P1001" and "console" in str(item["message"]) for item in diagnostics)
     assert not any("raise:builtins.ValueError" in str(item["message"]) for item in diagnostics)
@@ -658,6 +688,10 @@ def recover(message: str) -> int:
         return 0
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "recover")
+        return
+
     diagnostics = _diagnostics(source)
     assert any(item["code"] == "P1001" and "console" in str(item["message"]) for item in diagnostics)
 
@@ -702,6 +736,10 @@ def value() -> int:
 """
 
     assert _diagnostics(unreachable) == []
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(reachable), "value")
+        return
+
     assert any(item["code"] == "P1105" for item in _diagnostics(reachable))
 
 
@@ -721,6 +759,10 @@ def recover(message: str) -> int:
         return 0
     return 1
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "recover")
+        return
 
     diagnostic = next(
         item
@@ -855,6 +897,10 @@ def show(value: int) -> int:
 def bad(value: int) -> int:
     return apply(show, value)
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "bad")
+        return
 
     diagnostics = _diagnostics(source)
     assert any(
@@ -1081,6 +1127,10 @@ import os
 def run(command: str) -> int:
     return os.system(command)
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "run")
+        return
 
     diagnostic = next(
         item for item in _diagnostics(source) if item["code"] == "P1001"
@@ -1375,6 +1425,10 @@ def inspect(result: efct.Result[int, str]) -> int:
             return 0
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "inspect")
+        return
+
     diagnostics = _diagnostics(source)
 
     assert [item["code"] for item in diagnostics] == ["P1001"]
@@ -1448,6 +1502,10 @@ def choose(flag: bool) -> int:
     if flag:
         return 1
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "choose")
+        return
 
     assert "P1105" in _codes(source)
 

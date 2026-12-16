@@ -25,7 +25,12 @@ integer, Boolean, or `None` results when a natural-number measure strictly
 decreases on every reachable recursive call.
 For a mutually recursive group the measure can use both the arguments and
 the current function. It checks each body using the possible results of
-smaller calls.
+smaller calls. A contract that permits divergence can also be proved by checking
+every finite recursion prefix. Lean checks the effects of every reached step,
+including exceptions that propagate through recursive calls. This proof can
+succeed when recursion terminates for some inputs and runs indefinitely for others.
+The recursion model assumes an unbounded call stack. CPython can raise
+`RecursionError` at its interpreter limit.
 
 For supported module initializers, Lean checks top-level calls in source
 order, including references to earlier immutable literal constants. It
@@ -63,9 +68,9 @@ current iteration. An enclosing finalizer runs on return or when an exception
 escapes. For integer `while` guards with a supported comparison against a
 constant, including a comparison in an `and` expression, Lean can check that
 each iteration decreases a natural-number measure. The bounded proof also handles
-loops that exit in at most three iterations for every input. A literal `while True` with
-only `pass` or `continue` has a divergence outcome that Lean checks against
-the declaration.
+loops that exit in at most three iterations for every input. A loop containing
+only `pass` or `continue` diverges whenever its literal or local Boolean
+condition is true. Lean checks that outcome against the declaration.
 
 Lean models `ZeroDivisionError` from integer division and modulo,
 `IndexError` from tuple indexing, and supported built-in and custom
@@ -163,7 +168,7 @@ cargo test --locked -p efct-language-python
 
 # From an active CPython 3.13 or 3.14 development environment
 maturin develop
-EFCT_TEST_LEAN=1 python -m pytest tests/integration/analyzer/test_lean_guard.py
+EFCT_TEST_LEAN=1 python -m pytest
 ```
 
 For the Rust suite, unset both variables, rebuild the extension and run

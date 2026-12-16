@@ -5,6 +5,8 @@ from typing import TypedDict, cast
 import pytest
 from efct.cli import main
 
+from tests.proof_backend import LEAN_ENABLED, assert_lean_unproved
+
 PROJECT_ROOT = Path(__file__).parents[3]
 DIAGNOSTICS_ROOT = PROJECT_ROOT / "examples" / "diagnostics"
 REJECTED_ROOT = DIAGNOSTICS_ROOT / "rejected"
@@ -13,6 +15,8 @@ FIXED_ROOT = DIAGNOSTICS_ROOT / "fixed"
 
 class Diagnostic(TypedDict):
     code: str
+    function: str
+    severity: str
     message: str
 
 
@@ -61,6 +65,15 @@ def test_rejected_diagnostic_example_reports_expected_behavior(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     diagnostics = _check_json(REJECTED_ROOT / filename, capsys)
+    lean_functions = {
+        "hidden_file_read.py": "probe_file",
+        "hidden_nondeterminism.py": "session_marker",
+        "undeclared_exception.py": "require_non_negative",
+        "unproven_termination.py": "wait_forever",
+    }
+    if LEAN_ENABLED and filename in lean_functions:
+        assert_lean_unproved(diagnostics, lean_functions[filename])
+        return
     messages = [diagnostic["message"] for diagnostic in diagnostics]
     for expected in expected_messages:
         assert expected in messages

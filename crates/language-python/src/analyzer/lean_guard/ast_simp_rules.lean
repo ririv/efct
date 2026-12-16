@@ -1,9 +1,11 @@
 attribute [efct_ast_simps]
   EfctAst.Term.eval EfctAst.Arithmetic.eval EfctAst.Relation.eval EfctAst.bindIf EfctAst.bindOk
-  EfctAst.bindError EfctAst.completedIf EfctAst.completedOk EfctAst.completedError EfctAst.attemptIf
+  EfctAst.bindAssoc EfctAst.bindError EfctAst.completedIf EfctAst.completedOk EfctAst.completedError EfctAst.attemptIf
   EfctAst.attemptOk EfctAst.attemptRaised EfctAst.attemptDiverged EfctAst.attemptCallbackDiverged
   EfctAst.permitDivergenceIf EfctAst.permitDiverged EfctAst.permitCallbackDiverged
-  EfctAst.permitDivergenceOk EfctAst.externalResult EfctAst.Value.invoke
+  EfctAst.Eval.prefixOracle EfctAst.prefixSafeIf EfctAst.prefixSafeOk EfctAst.prefixSafeDiverged
+  EfctAst.Eval.raisingPrefixOracle EfctAst.prefixAllowsIf EfctAst.prefixAllowsOk
+  EfctAst.prefixAllowsDiverged EfctAst.prefixAllowsRaised EfctAst.permitDivergenceOk EfctAst.externalResult EfctAst.Value.invoke
   EfctAst.ExceptionKind.selectorName EfctAst.ExceptionKind.hasForeignGroup EfctAst.externalGroup
   EfctAst.Value.appendItem EfctAst.intLists
   EfctAst.readLoopState EfctAst.readLoopStep EfctAst.testLoop EfctAst.loopLocals EfctAst.argumentLocals

@@ -1,7 +1,6 @@
 """Run the same proof fixtures with the default and Lean-enabled builds."""
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +10,8 @@ from efct import _core
 from efct.cli import main
 from efct.frontend import encode_source, prepare_module
 
-LEAN_ENABLED = os.environ.get("EFCT_TEST_LEAN") == "1"
+from tests.proof_backend import LEAN_ENABLED, assert_lean_unproved
+
 MODULE = """import efct
 
 _efct = efct.pure()
@@ -2486,3 +2486,44 @@ print(calculate(7, -3), calculate(7, 0))
         assert capsys.readouterr().out == "-3 7\n"
     else:
         assert ("P1601" if LEAN_ENABLED else "ZeroDivisionError") in report
+
+
+@pytest.mark.parametrize("exception", ["ValueError", "TypeError"])
+def test_ast_divergent_recursion_checks_every_escape(exception: str) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.pure(efct.partial.Diverge(), efct.partial.Raise(ValueError))
+def countdown(value: int) -> int:
+    if value == 0:
+        raise {exception}("at the bottom")
+    return countdown(value - 1)
+"""
+    )
+    if exception == "ValueError":
+        assert result == []
+    elif LEAN_ENABLED:
+        assert_lean_unproved(result, "countdown")
+    else:
+        assert_rejected(result, "TypeError")
+
+
+def test_ast_recursion_divergence_does_not_hide_an_exception_reached_deeper() -> None:
+    result = diagnostics(
+        """import efct
+
+@efct.pure(efct.partial.Diverge(), efct.partial.Raise(ValueError))
+def countdown(value: int) -> int:
+    if value == -8:
+        raise ValueError("reached after several recursive calls")
+    return countdown(value - 1)
+
+@efct.pure(efct.partial.Diverge())
+def run() -> int:
+    return countdown(0)
+"""
+    )
+    if LEAN_ENABLED:
+        assert_lean_unproved(result, "run")
+    else:
+        assert_rejected(result, "ValueError")

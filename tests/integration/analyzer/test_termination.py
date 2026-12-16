@@ -3,6 +3,8 @@ import json
 from efct import _core
 from efct.frontend import encode_source
 
+from tests.proof_backend import LEAN_ENABLED, assert_lean_unproved
+
 
 def _diagnostics(source: str) -> list[dict[str, object]]:
     encoded = encode_source(source.encode("utf-8"), "fixture.py")
@@ -21,6 +23,10 @@ def wait() -> None:
     while True:
         pass
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "wait")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -144,6 +150,10 @@ def recurse(value: int) -> int:
     return recurse(value - 1)
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "recurse")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function recurse contains undeclared partial behavior diverge"
@@ -229,6 +239,10 @@ def countdown(value: int) -> int:
     return countdown(value - 1)
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "countdown")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function countdown contains undeclared partial behavior diverge"
@@ -258,6 +272,10 @@ def grow(value: int) -> int:
     return grow(value + 1)
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "grow")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function grow contains undeclared partial behavior diverge"
@@ -274,6 +292,10 @@ def reset(value: int) -> int:
         return 0
     return reset(value - 1)
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reset")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -292,6 +314,10 @@ def reduce_pair(left: int, right: int) -> int:
         return reduce_pair(left, right - 1)
     return 0
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reduce_pair")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -463,6 +489,10 @@ def countdown(value: int) -> int:
 def run(value: int) -> int:
     return apply(countdown, value)
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "run")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (

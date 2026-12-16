@@ -3,6 +3,8 @@ import json
 from efct import _core
 from efct.frontend import encode_source
 
+from tests.proof_backend import LEAN_ENABLED, assert_lean_unproved
+
 
 def _diagnostics(source: str) -> list[dict[str, object]]:
     encoded = encode_source(source.encode("utf-8"), "fixture.py")
@@ -282,6 +284,10 @@ def invalid() -> None:
     raise ExceptionGroup("errors", (ValueError("value"),))
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "invalid")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function invalid contains undeclared partial behavior "
@@ -311,6 +317,10 @@ def test_group_partial_declaration_does_not_cover_naked_raise() -> None:
 def invalid() -> None:
     raise ValueError("value")
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "invalid")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (

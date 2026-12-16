@@ -19,6 +19,7 @@ use crate::hir::{Function, FunctionKind};
 
 const MAX_ANALYSIS_PROOF_TIME: Duration = Duration::from_secs(120);
 
+#[derive(PartialEq)]
 pub(super) enum ProofError {
     MissingAst,
     BudgetExhausted,
@@ -108,7 +109,7 @@ impl<'a> Verifier<'a> {
             .name
             .rsplit_once('.')
             .map_or("__single__", |(module, _)| module);
-        let request = Request::new(&AstObligation {
+        let mut obligation = AstObligation {
             version: AST_VERSION,
             function_span: function.span,
             module_initializer: function.kind == FunctionKind::ModuleInitializer,
@@ -125,6 +126,7 @@ impl<'a> Verifier<'a> {
             allowed_external: &external,
             allowed_effect_variables: &effect_variables,
             allow_divergence: bound.contains_divergence(),
+            recursion_prefix: false,
             builtin_frozen_set: !self.externals.contains_key("frozenset"),
             builtin_range: !self.externals.contains_key("range"),
             builtin_exceptions: !self
@@ -140,8 +142,17 @@ impl<'a> Verifier<'a> {
                 .collect::<Vec<_>>(),
             api_operations: ast_api_operations(),
             registered_operations: &self.registered_operations,
-        })
-        .ok_or(ProofError::Unproved)?;
+        };
+        let ranked = self.check_obligation(&obligation);
+        if ranked == Err(ProofError::Unproved) && obligation.allow_divergence {
+            obligation.recursion_prefix = true;
+            return self.check_obligation(&obligation);
+        }
+        ranked
+    }
+
+    fn check_obligation(&self, obligation: &AstObligation<'_>) -> Result<(), ProofError> {
+        let request = Request::new(obligation).ok_or(ProofError::Unproved)?;
         let elapsed = self.elapsed.get();
         let remaining = MAX_ANALYSIS_PROOF_TIME.saturating_sub(elapsed);
         if remaining.is_zero() {

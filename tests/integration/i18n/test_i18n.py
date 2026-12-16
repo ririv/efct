@@ -23,6 +23,8 @@ from efct.message_catalog import (
     MessageTemplate,
 )
 
+from tests.proof_backend import LEAN_ENABLED
+
 
 def _render_template(template: str) -> str:
     fields = {
@@ -67,6 +69,9 @@ def bad(value: int) -> int:
 
     assert main(["check", str(source)]) == 1
     output = capsys.readouterr().out
+    if LEAN_ENABLED:
+        assert output.splitlines() == [f"P1601 {source}:4:1", "Lean 未能生成通过校验的 Python 主体契约证明"]
+        return
     assert "函数 bad 包含未声明效果 console" in output
     assert "效果来源：" in output
     assert "调用 builtins.print" in output
@@ -98,6 +103,9 @@ def bad(value: int) -> None:
     assert main(["check", str(source)]) == 1
     output = capsys.readouterr().out
 
+    if LEAN_ENABLED:
+        assert output.splitlines() == [f"P1601 {source}:8:1", "Lean 未能生成通过校验的 Python 主体契约证明"]
+        return
     assert "调用 show（bad）" in output
     assert "调用 builtins.print（show）" in output
 
@@ -171,6 +179,10 @@ def bad(value: int) -> int:
     )
 
     assert result.returncode != 0
+    if LEAN_ENABLED:
+        assert "P1601" in result.stderr
+        assert "Lean 未能生成通过校验的 Python 主体契约证明" in result.stderr
+        return
     assert "函数 bad 包含未声明效果 console" in result.stderr
     assert "调用 builtins.print" in result.stderr
     assert "调用 builtins.print（bad）" not in result.stderr

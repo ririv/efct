@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.proof_backend import LEAN_ENABLED, LEAN_UNPROVED
 from tests.trust_support import (
     installation_digest,
     installation_fingerprint,
@@ -163,7 +164,8 @@ def wait_forever() -> None:
     )
 
     assert result.returncode != 0
-    assert "undeclared partial behavior diverge" in result.stderr
+    message = LEAN_UNPROVED if LEAN_ENABLED else "undeclared partial behavior diverge"
+    assert message in result.stderr
 
 
 def test_optimized_python_removes_runtime_assert_but_keeps_effect_upper_bound(
@@ -770,9 +772,13 @@ def bad(value: int) -> int:
 
     assert result.returncode != 0
     assert "EfctStartupError" in result.stderr
-    assert "P1001" in result.stderr
-    assert "Call builtins.print" in result.stderr
-    assert "invalid_module.py:5" in result.stderr
+    if LEAN_ENABLED:
+        assert result.stderr.splitlines()[-1] == f"P1601: {LEAN_UNPROVED}"
+        assert "invalid_module.py did not pass Efct validation" in result.stderr
+    else:
+        assert "P1001" in result.stderr
+        assert "Call builtins.print" in result.stderr
+        assert "invalid_module.py:5" in result.stderr
 
 
 def test_exact_argument_contract_rejects_before_function_body_executes(

@@ -1,8 +1,9 @@
 import json
-import os
 
 from efct import _core
 from efct.frontend import encode_source
+
+from tests.proof_backend import LEAN_ENABLED, assert_lean_unproved
 
 
 def _diagnostics(source: str) -> list[dict[str, object]]:
@@ -243,6 +244,10 @@ def reject(value: int) -> int:
     return value
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reject")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function reject contains undeclared partial behavior "
@@ -257,6 +262,10 @@ def test_unused_partial_whitelist_entry_produces_warning() -> None:
 def identity(value: int) -> int:
     return value
 """
+
+    if LEAN_ENABLED:
+        assert _diagnostics(source) == []
+        return
 
     diagnostic = _diagnostic(source, "W1001")
     assert diagnostic["severity"] == "Warning"
@@ -344,6 +353,10 @@ reject(0)
 
     assert _diagnostics(inferred) == []
     assert _diagnostics(bounded) == []
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(exact), "<module>")
+        return
+
     diagnostic = _diagnostic(exact, "P1001")
     assert diagnostic["message"] == (
         "Module initialization contains undeclared partial behavior "
@@ -395,6 +408,10 @@ def reject(value: int) -> int:
 def run(value: int) -> int:
     return apply(reject, value)
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "run")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -495,6 +512,10 @@ def reject() -> None:
     raise ArithmeticError("arithmetic")
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reject")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function reject contains undeclared partial behavior "
@@ -566,6 +587,10 @@ def quotient(value: int, divisor: int) -> int:
     return value // divisor
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "quotient")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function quotient contains undeclared partial behavior "
@@ -611,6 +636,10 @@ def quotient(value: int, divisor: int) -> int:
 def run(value: int, divisor: int) -> int:
     return quotient(value, divisor)
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "run")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -680,6 +709,10 @@ def test_tuple_index_error_is_rejected_by_explicit_empty_contract() -> None:
 def item(values: tuple[int, ...], index: int) -> int:
     return values[index]
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "item")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -852,6 +885,10 @@ def run(values: tuple[int, ...], index: int) -> int:
     return item(values, index)
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "run")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function run contains undeclared partial behavior raise:builtins.IndexError"
@@ -895,6 +932,10 @@ def test_frozen_map_key_error_is_rejected_by_explicit_empty_contract() -> None:
 def item(mapping: efct.FrozenMap[str, int], key: str) -> int:
     return mapping[key]
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "item")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -951,7 +992,7 @@ def answer() -> int:
     return efct.FrozenMap((("answer", 42),))["answer"]
 """
 
-    if os.environ.get("EFCT_TEST_LEAN") == "1":
+    if LEAN_ENABLED:
         assert _diagnostics(source) == []
         return
 
@@ -972,6 +1013,10 @@ def item(mapping: efct.FrozenMap[str, int], key: str) -> int:
 def run(mapping: efct.FrozenMap[str, int], key: str) -> int:
     return item(mapping, key)
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "run")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -1028,6 +1073,10 @@ def build(first: str, second: str) -> efct.FrozenMap[str, int]:
     return efct.FrozenMap(((first, 1), (second, 2)))
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "build")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function build contains undeclared partial behavior raise:builtins.ValueError"
@@ -1073,6 +1122,10 @@ def run(first: str, second: str) -> efct.FrozenMap[str, int]:
     return build(first, second)
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "run")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function run contains undeclared partial behavior raise:builtins.ValueError"
@@ -1093,6 +1146,10 @@ def recover() -> int:
     except ZeroDivisionError:
         return 0
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "recover")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -1334,6 +1391,10 @@ def item(values: tuple[int, ...], index: int) -> int:
         raise
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "item")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function item contains undeclared partial behavior "
@@ -1565,6 +1626,10 @@ def invalid() -> None:
     else:
         raise ValueError("else")
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "invalid")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -1854,6 +1919,10 @@ def apply[E: efct.EffectSet](
         return 0
 """
 
+    if LEAN_ENABLED:
+        assert _diagnostics(source) == []
+        return
+
     diagnostic = _diagnostic(source, "P1201")
     assert diagnostic["message"] == (
         "A non-fallthrough finally cannot override an unresolved effect variable"
@@ -1954,6 +2023,11 @@ def reject() -> None:
         raise
 """
 
+    # A caller's active exception can reach this bare raise.
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reject")
+        return
+
     assert _diagnostics(source) == []
 
 
@@ -1971,6 +2045,11 @@ def reject(flag: bool) -> None:
     finally:
         raise
 """
+
+    # A normal protected path can re-raise the caller's active exception.
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reject")
+        return
 
     assert _diagnostics(source) == []
 
@@ -2022,6 +2101,11 @@ def reject() -> None:
         raise
 """
 
+    # The handled ValueError is cleared, but a caller's exception can remain active.
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reject")
+        return
+
     assert _diagnostics(source) == []
 
 
@@ -2060,6 +2144,11 @@ def apply[E: efct.EffectSet](
         raise
 """
 
+    # After a normal callback return, a bare raise can escape outside E.
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "apply")
+        return
+
     assert _diagnostics(source) == []
 
 
@@ -2093,6 +2182,10 @@ def invalid(flag: bool) -> int:
         else:
             return 0
 """
+
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "invalid")
+        return
 
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
@@ -2196,6 +2289,10 @@ def reject(message: str) -> None:
     raise ValueError(message)
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "reject")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function reject contains undeclared partial behavior "
@@ -2290,6 +2387,10 @@ def invalid(condition: bool) -> None:
     assert condition
 """
 
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "invalid")
+        return
+
     diagnostic = _diagnostic(source, "P1001")
     assert diagnostic["message"] == (
         "Function invalid contains undeclared partial behavior "
@@ -2335,6 +2436,11 @@ def invalid() -> int:
     assert False
     print("unreachable")
 """
+
+    # With assertions disabled, execution reaches the console call.
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "invalid")
+        return
 
     assert _diagnostics(source) == []
 
@@ -2441,5 +2547,10 @@ def invalid() -> None:
     finally:
         raise
 """
+
+    # With assertions disabled, the bare raise can see a caller's exception.
+    if LEAN_ENABLED:
+        assert_lean_unproved(_diagnostics(source), "invalid")
+        return
 
     assert _diagnostics(source) == []
