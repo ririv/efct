@@ -88,7 +88,10 @@ loop `else` path. For `range` and variadic tuples, Lean proves safe execution
 over arbitrary finite lengths, including zero. Variable-length `for` loops
 and ranked `while` loops carry integer locals and appends to existing integer
 lists. Aliases of one list share one carried value. List aliases used this way
-must keep their bindings throughout the loop body. For integer `while` loops with a
+must keep their bindings throughout the loop body. Lean follows early returns
+and verifies the code reached after `break`, which skips the loop's `else`.
+This loop model applies when there is no enclosing exception handler that
+could observe partially updated loop locals. For integer `while` loops with a
 supported comparison against a constant, Lean can check that each iteration
 decreases a natural-number measure. The bounded proof also handles loops that
 exit in at most three iterations for every input. A literal `while True` with
@@ -120,11 +123,13 @@ handles and other opaque API results can be stored or discarded.
 Lean also checks calls against configured external signatures and effect
 declarations that the trust policy permits. Supported external returns
 include tuples, optional values, results, and collections with scalar
-elements. An external declaration can permit a built-in exception family.
-Lean considers handlers for more specific subclasses because the actual
-exception may be a subclass of that family.
-The evaluator can invoke certified callbacks with scalar signatures and
-specialize a higher-order call to a known project function. The model gives
+elements. An external declaration can permit a built-in exception family
+or specify the built-in families of an exception group's leaves. Lean
+checks escaping groups against their leaf declarations and accounts for
+the subclasses an external boundary may raise.
+The evaluator can invoke certified callbacks on immutable data, including
+tuples and `Result` values, and specialize a higher-order call to a known
+project function. The model gives
 repeated calls to the same pure callback with equal arguments equal results.
 For exact strings, it models `strip` and `lower`
 as total deterministic transformations whose contents are unconstrained. The evaluator defines signed
@@ -158,7 +163,8 @@ the correspondence between the Lean evaluator and CPython, and runtime
 exact-type and dependency contracts are part of the trust boundary. Existing
 HIR obligations and ordinary analysis handle constructs outside the AST
 fragment, including more general recursive and higher-order calls, list
-rebinding in variable-length loops, and registered external exception groups.
+rebinding in variable-length loops, and splitting external exception groups
+whose subclasses can override group methods.
 Projects that define modules with the same names as modeled system modules
 use ordinary analysis to keep the module identities unambiguous.
 A project AST snapshot over

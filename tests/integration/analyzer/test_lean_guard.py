@@ -606,6 +606,30 @@ def calculate(numerator: int) -> int:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("covered", [True, False])
+def test_ast_checks_leaf_families_of_registered_external_groups(covered: bool) -> None:
+    leaves = ", 'raise-group:builtins.TypeError'" if covered else ""
+    result = diagnostics_with_external(
+        f"""import efct
+from vendor import read
+
+@efct.effects("file.read", "raise-group:builtins.ValueError"{leaves})
+def calculate() -> int:
+    value = read()
+    return 1 // (value * value + 1)
+""",
+        "vendor.read",
+        [],
+        "int",
+        effects=["file.read", "raise-group:builtins.ValueError", "raise-group:builtins.TypeError"],
+    )
+    if LEAN_ENABLED and covered:
+        assert result == []
+    else:
+        expected = "ZeroDivisionError" if covered else "TypeError"
+        assert any(expected in str(item["message"]) for item in result)
+
+
 def test_ast_keeps_external_trust_policy() -> None:
     result = diagnostics_with_external(
         """from efct import pure
@@ -1032,6 +1056,51 @@ def calculate(x: int, count: int) -> int:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("offset", [1, 0])
+def test_ast_break_keeps_updated_state_and_skips_loop_else(offset: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(count: int) -> int:
+    divisor = count - count
+    for index in range(count):
+        if index >= 0:
+            divisor = index - index + {offset}
+            break
+    else:
+        divisor = count - count + 1
+    return 1 // divisor
+"""
+    )
+    if LEAN_ENABLED and offset == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("offset", [1, 0])
+def test_ast_returns_early_from_ranked_while(offset: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(count: int) -> int:
+    while count > 0:
+        if count > 1:
+            count -= 1
+            continue
+        return 1 // (count - 1 + {offset})
+    else:
+        return 1
+"""
+    )
+    if LEAN_ENABLED and offset == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
 @pytest.mark.parametrize("adjustment", [1, 0])
 def test_ast_checks_construction_and_field_reads_of_frozen_records(adjustment: int) -> None:
     result = diagnostics(
@@ -1162,6 +1231,27 @@ def calculate(value: str) -> int:
 """
     )
     if LEAN_ENABLED and suffix:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("offset", [1, 0])
+def test_ast_checks_structured_callback_inputs_and_outputs(offset: int) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.pure()
+def calculate(
+    callback: efct.PureCallable[[tuple[int, str]], tuple[int, str]],
+    data: tuple[int, str],
+) -> int:
+    output = callback(data)
+    value = output[0]
+    return 1 // (value * value + {offset})
+"""
+    )
+    if LEAN_ENABLED and offset == 1:
         assert result == []
     else:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)

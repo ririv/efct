@@ -531,7 +531,13 @@ fn ast_value_type(kind: &Type) -> bool {
         Type::PureCallable {
             parameters,
             returns,
-        } => parameters.iter().all(ast_scalar_type) && ast_scalar_type(returns),
+        } => {
+            parameters
+                .iter()
+                .all(|kind| kind.is_data_value() && ast_value_type(kind))
+                && returns.is_data_value()
+                && ast_value_type(returns)
+        }
         Type::Result(success, failure) => ast_value_type(success) && ast_value_type(failure),
         Type::Record { fields, .. } => fields.iter().all(|(_, kind)| ast_value_type(kind)),
         _ => ast_scalar_type(kind),

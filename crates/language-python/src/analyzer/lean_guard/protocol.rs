@@ -12,7 +12,7 @@ use crate::external::{ExternalDefinition, TrustLevel};
 use crate::types::Type;
 
 pub(super) const VERSION: u8 = 1;
-pub(super) const AST_VERSION: u8 = 14;
+pub(super) const AST_VERSION: u8 = 15;
 const LEAN_REVISION: &str = "68218e876d2a38b1985b8590fff244a83c321783";
 
 #[derive(Serialize)]
@@ -152,6 +152,7 @@ pub(super) struct AstApiOperation<'a> {
     returns: AstValueKind,
     external: Vec<&'static str>,
     raises: Vec<&'a str>,
+    group_leaves: Vec<&'a str>,
     diverges: bool,
     mode: Option<AstApiMode>,
 }
@@ -264,6 +265,7 @@ fn ast_api_operation(
         returns,
         external: Vec::new(),
         raises: Vec::new(),
+        group_leaves: Vec::new(),
         diverges: false,
         mode,
     };
@@ -290,6 +292,7 @@ pub(super) fn ast_registered_operation(
         returns: AstValueKind::data(&definition.returns)?,
         external: Vec::new(),
         raises: Vec::new(),
+        group_leaves: Vec::new(),
         diverges: false,
         mode: None,
     };
@@ -302,6 +305,12 @@ pub(super) fn ast_registered_operation(
                     && exception.as_str() != "builtins.ExceptionGroup" =>
             {
                 operation.raises.push(exception.as_str());
+            }
+            Effect::Partial(PartialBehavior::RaiseGroup(exception))
+                if crate::exceptions::resolve_builtin_exception(exception.as_str()).is_some()
+                    && exception.as_str() != "builtins.ExceptionGroup" =>
+            {
+                operation.group_leaves.push(exception.as_str());
             }
             Effect::Partial(_) => return None,
         }

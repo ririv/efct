@@ -41,6 +41,7 @@ inductive ExceptionKind where
   | withMessage (kind : ExceptionKind) (units : List Nat) (quoted : Bool)
   | custom (name : String × String) (ancestors : List (String × String)) (base : ExceptionKind)
   | registered (family : ExceptionKind) (additionalMatches : List (String × String))
+  | registeredGroup (leafFamilies : List ExceptionKind) (additionalMatches : List (String × String))
   deriving ToExpr
 
 def sameExceptionName (left right : String × String) : Bool :=
@@ -59,6 +60,7 @@ def ExceptionKind.selectorName : ExceptionKind → Option (String × String)
   | .notImplemented => some ("builtins", "NotImplementedError")
   | .value => some ("builtins", "ValueError")
   | .typeError => some ("builtins", "TypeError")
+  | .group _ => some ("builtins", "ExceptionGroup")
   | .custom name _ _ => some name
   | _ => none
 
@@ -66,6 +68,8 @@ def ExceptionKind.matches : ExceptionKind → ExceptionKind → Bool
   | .withMessage kind _ _, selector => kind.matches selector
   | .registered family additional, selector =>
       family.matches selector || selector.selectorName.any (fun name => additional.any (sameExceptionName name))
+  | .registeredGroup _ additional, selector =>
+      selector.selectorName.any (fun name => additional.any (sameExceptionName name))
   | .custom name parents _, .custom expected _ _ => sameExceptionName name expected || parents.any (sameExceptionName expected)
   | .custom _ _ base, selector => base.matches selector
   | _, .base
@@ -115,14 +119,24 @@ def ExceptionKind.merge : List ExceptionKind → Option ExceptionKind
   | exceptions => some (.group (exceptions.flatMap ExceptionKind.leaves))
 
 def ExceptionKind.allowed (ordinary grouped : List ExceptionKind) : ExceptionKind → Bool
-  | .group leaves => leaves.all (fun leaf => grouped.any leaf.matches)
+  | .group leaves | .registeredGroup leaves _ => leaves.all (fun leaf => grouped.any leaf.matches)
   | caught => ordinary.any caught.matches
+
+def ExceptionKind.hasForeignGroup : ExceptionKind → Bool
+  | .registeredGroup .. => true
+  | .withMessage kind _ _ => kind.hasForeignGroup
+  | _ => false
 
 inductive Failure where
   | raised (exception : ExceptionKind)
   | unallowedExternal | diverged | loopLimit | fallthrough | invalidValue
 
 abbrev Eval := Except Failure
+
+def Eval.mapM (convert : α → Eval β) : List α → Eval (List β)
+  | [] => .ok []
+  | value :: rest => (convert value).bind fun item =>
+      (mapM convert rest).bind fun items => .ok (item :: items)
 
 inductive Key where
   | integer (value : Int)
@@ -133,11 +147,19 @@ inductive Key where
 
 abbrev ExecutionPath := List Nat
 
-inductive ScalarValue where
+-- Callable inputs contain only data, so a closure cannot occur in its own
+-- argument type. Keep the same observable data as the evaluator.
+inductive CallbackData where
   | int (value : Int)
   | bool (value : Bool)
   | unit
   | sequence (kind : SequenceKind) (units : List Nat)
+  | tuple (items : List CallbackData)
+  | variadic (kind : Kind) (length : Nat) (integer : Nat → Int) (units : Nat → List Nat)
+  | result (success : Bool) (payload : CallbackData)
+  | frozenSet (elements : List Key)
+  | mapping (entries : List (Key × CallbackData))
+  | symbolicMap (kind : Kind) (contains : Key → Bool) (integer : Key → Int) (units : Key → List Nat)
 
 structure SymbolicValues where
   integer : Nat → Int
@@ -153,7 +175,7 @@ structure SymbolicValues where
 structure Inputs where
   values : SymbolicValues
   textMethod : TextMethod → List Nat → List Nat
-  callableResult : Nat → List ScalarValue → SymbolicValues
+  callableResult : Nat → List CallbackData → SymbolicValues
   assertionsEnabled : Bool
   externalResponse : ExecutionPath → Nat
   externalValues : ExecutionPath → SymbolicValues
@@ -197,6 +219,7 @@ inductive Term where
       (initial body next : Term)
   | whileFold (firstSlot intCount listCount index : Nat) (ascending : Bool) (boundary : Int)
       (initial condition body next : Term)
+  | leaveLoop (continuation : Term)
   | callRecursive (arguments : Term)
   | recursion (firstSlot count index : Nat) (ascending : Bool) (phases : Nat) (arguments body : Term)
   | slot (index : Nat)
@@ -212,11 +235,11 @@ inductive Term where
   | splitGroup (exceptionSlot matchedSlot residualSlot : Nat) (selectors : List ExceptionKind) (yes no : Term)
   | mergeGroup (residualSlot mergedSlot : Nat) (pending : List Nat) (yes no : Term)
   | handleException (index : Nat) (selectors : List ExceptionKind) (yes no : Term)
-  | externalCall (permitted registered : Bool) (raises : List ExceptionKind)
+  | externalCall (permitted registered : Bool) (raises groupLeaves : List ExceptionKind)
       (diverges : Bool) (arguments result : Term)
   | importModule (initializer : Term)
   | textMethod (method : TextMethod) (operand : Term)
-  | callableParameter (slot : Nat) (returns : Kind)
+  | callableParameter (slot : Nat) (returns : Term)
   | function (firstSlot count : Nat) (body : Term)
   | invoke (callee arguments : Term)
   | assertionsEnabled
@@ -232,7 +255,7 @@ inductive Value where
   | bool (value : Bool)
   | unit
   | result (success : Bool) (payload : Value)
-  | callable (run : ExecutionPath → List ScalarValue → Eval ScalarValue)
+  | callable (run : ExecutionPath → List CallbackData → Eval CallbackData)
   | frozenSet (elements : List Key)
   | mapping (entries : List (Key × Value))
   | symbolicMap (kind : Kind) (contains : Key → Bool) (integer : Key → Int) (units : Key → List Nat)
@@ -243,6 +266,7 @@ inductive Value where
   | range (start step : Int) (length : Nat)
   | exception (kind : ExceptionKind)
   | opaque
+  | loopExit (value : Value)
 
 def Value.tupleElement (kind : Kind) (integer : Int) (units : List Nat) : Eval Value :=
   match kind with
@@ -252,17 +276,31 @@ def Value.tupleElement (kind : Kind) (integer : Int) (units : List Nat) : Eval V
   | .sequence kind => .ok (.immutableSequence kind units)
   | _ => .error .invalidValue
 
-def externalResult (result : Eval Value) (raises : List ExceptionKind) (diverges registered : Bool)
+-- A foreign group can contain arbitrarily many leaves. Checking an escaping
+-- group uses its declared leaf families, without opening the group object.
+def externalGroup (families : List ExceptionKind)
+    (additional : List (String × String)) : Option ExceptionKind :=
+  match families with
+  | [] => none
+  | _ :: _ => some (.registeredGroup families additional)
+
+def externalResult (result : Eval Value) (raises : List ExceptionKind) (group : Option ExceptionKind)
+    (diverges registered : Bool)
     (units : List Nat) (additional : List (String × String)) (response : Nat) : Eval Value :=
   match raises with
-  | [] => if diverges && response != 0 then .error .diverged else result
+  | [] =>
+    match group with
+    | none => if diverges && response != 0 then .error .diverged else result
+    | some exception =>
+      if response = 0 then .error (.raised exception)
+      else if diverges && response != 1 then .error .diverged else result
   | caught :: rest =>
     if response = 0 then
       -- A registered boundary declares an exception family. The concrete
       -- subclass can match more handlers than its declared family does.
       let observed := if registered then .registered caught additional else caught
       .error (.raised (.withMessage observed units false))
-    else externalResult result rest diverges registered units additional (response - 1)
+    else externalResult result rest group diverges registered units additional (response - 1)
 
 def Value.asKey : Value → Eval Key
   | .int value => .ok (.integer value)
@@ -331,26 +369,40 @@ def Value.textMethod (method : List Nat → List Nat) : Value → Eval Value
   | .immutableSequence .text units => .ok (.immutableSequence .text (method units))
   | _ => .error .invalidValue
 
-def ScalarValue.toValue : ScalarValue → Value
-  | .int value => .int value
-  | .bool value => .bool value
-  | .unit => .unit
-  | .sequence kind units => .immutableSequence kind units
+def CallbackData.toValue : Nat → CallbackData → Value
+  | 0, _ => .opaque
+  | _ + 1, .int value => .int value
+  | _ + 1, .bool value => .bool value
+  | _ + 1, .unit => .unit
+  | _ + 1, .sequence kind units => .immutableSequence kind units
+  | fuel + 1, .tuple items => .tuple (items.map (CallbackData.toValue fuel))
+  | _ + 1, .variadic kind length integer units => .variadic kind length integer units
+  | fuel + 1, .result success payload => .result success (payload.toValue fuel)
+  | _ + 1, .frozenSet elements => .frozenSet elements
+  | fuel + 1, .mapping entries => .mapping (entries.map fun (key, item) => (key, item.toValue fuel))
+  | _ + 1, .symbolicMap kind contains integer units => .symbolicMap kind contains integer units
 
-def Value.asScalar : Value → Eval ScalarValue
-  | .int value => .ok (.int value)
-  | .bool value => .ok (.bool value)
-  | .unit => .ok .unit
-  | .immutableSequence kind units => .ok (.sequence kind units)
-  | _ => .error .invalidValue
+def Value.asCallbackData : Nat → Value → Eval CallbackData
+  | 0, _ => .error .invalidValue
+  | _ + 1, .int value => .ok (.int value)
+  | _ + 1, .bool value => .ok (.bool value)
+  | _ + 1, .unit => .ok .unit
+  | _ + 1, .immutableSequence kind units => .ok (.sequence kind units)
+  | fuel + 1, .tuple items =>
+    (Eval.mapM (Value.asCallbackData fuel) items).bind fun data => .ok (.tuple data)
+  | _ + 1, .variadic kind length integer units => .ok (.variadic kind length integer units)
+  | fuel + 1, .result success payload =>
+    (payload.asCallbackData fuel).bind fun data => .ok (.result success data)
+  | _ + 1, .frozenSet elements => .ok (.frozenSet elements)
+  | fuel + 1, .mapping entries =>
+    let convert := fun (entry : Key × Value) =>
+      (entry.2.asCallbackData fuel).bind fun data => .ok (entry.1, data)
+    (Eval.mapM convert entries).bind fun data => .ok (.mapping data)
+  | _ + 1, .symbolicMap kind contains integer units => .ok (.symbolicMap kind contains integer units)
+  | _, _ => .error .invalidValue
 
-def scalars : List Value → Eval (List ScalarValue)
-  | [] => .ok []
-  | value :: rest => value.asScalar.bind fun scalar =>
-      (scalars rest).bind fun values => .ok (scalar :: values)
-
-def Value.invoke (path : ExecutionPath) (arguments : List ScalarValue) : Value → Eval Value
-  | .callable run => (run path arguments).bind (fun value => .ok value.toValue)
+def Value.invoke (path : ExecutionPath) (arguments : List CallbackData) : Value → Eval Value
+  | .callable run => (run path arguments).bind (fun value => .ok (value.toValue 16))
   | _ => .error .invalidValue
 
 def Value.asInt : Value → Eval Int
@@ -468,6 +520,7 @@ def Value.fromException : Option ExceptionKind → Value
 def exceptionLeaves : List Value → Eval (List ExceptionKind)
   | [] => .ok []
   | value :: rest => value.asException.bind fun exception =>
+      if exception.hasForeignGroup then .error .invalidValue else
       (exceptionLeaves rest).bind fun leaves => .ok (exception.leaves ++ leaves)
 
 def loadExceptions (locals : Nat → Eval Value) : List Nat → Eval (List ExceptionKind)
@@ -661,20 +714,29 @@ theorem completedRecursionAttempt (step : RecursiveCall Int → RecursiveCall In
   | ok value => exact done value
   | error failure => simp [result, Eval.completed] at finished
 
-def Eval.finishLoop (step : RecursiveCall σ σ → RecursiveCall σ σ)
-    (measure : RecursiveFrame σ → Nat) (arguments : RecursiveFrame σ) : Eval σ :=
+def Eval.finishLoop (step : RecursiveCall α σ → RecursiveCall α σ)
+    (measure : RecursiveFrame σ → Nat) (arguments : RecursiveFrame σ) : Eval α :=
   recurse step measure (measure arguments + 1) arguments
 
-theorem completedLoopBind [Inhabited σ] (step : RecursiveCall σ σ → RecursiveCall σ σ)
-    (measure : RecursiveFrame σ → Nat) (arguments : RecursiveFrame σ) (next : σ → Eval α)
-    (stepSafe : ∀ arguments (oracle : RecursiveFrame σ → σ),
+def resumeLoop (next : σ → Eval Value) : Sum σ Value → Eval Value
+  | .inl state => next state
+  | .inr value => .ok value
+
+theorem completedLoopBind [Inhabited σ]
+    (step : RecursiveCall (Sum σ Value) σ → RecursiveCall (Sum σ Value) σ)
+    (measure : RecursiveFrame σ → Nat) (arguments : RecursiveFrame σ) (next : σ → Eval Value)
+    (stepSafe : ∀ arguments (oracle : RecursiveFrame σ → Sum σ Value),
       (step (Eval.callBelow measure arguments (fun next => .ok (oracle next))) arguments).completed = true)
     (done : ∀ result, (next result).completed = true) :
-    Eval.completed ((Eval.finishLoop step measure arguments).bind next) = true := by
+    Eval.completed ((Eval.finishLoop step measure arguments).bind (resumeLoop next)) = true := by
   unfold Eval.finishLoop
+  letI : Inhabited (Sum σ Value) := ⟨.inl default⟩
   have finished := recurseCompleted step measure stepSafe (measure arguments + 1) arguments (by omega)
   cases result : Eval.recurse step measure (measure arguments + 1) arguments with
-  | ok value => exact done value
+  | ok outcome =>
+    cases outcome with
+    | inl state => exact done state
+    | inr _ => rfl
   | error failure => simp [result, Eval.completed] at finished
 
 def integers : List Value → Eval RecursiveArgs
@@ -708,14 +770,31 @@ theorem foldCompleted (step : Nat → σ → Eval σ) (initial : σ)
     | ok state => exact every count (Nat.lt_succ_self count) state
     | error failure => simp [prefixResult, Eval.completed] at prefixOk
 
-theorem completedFoldBind (step : Nat → σ → Eval σ)
-    (initial : σ) (count : Nat) (next : σ → Eval α)
+def Eval.foldUntil (step : Nat → σ → Eval (Sum σ Value)) (initial : σ) (count : Nat) :
+    Eval (Sum σ Value) :=
+  Eval.fold (fun index => resumeLoopStep (step index)) (.inl initial) count
+where
+  resumeLoopStep (step : σ → Eval (Sum σ Value)) : Sum σ Value → Eval (Sum σ Value)
+    | .inl state => step state
+    | .inr value => .ok (.inr value)
+
+theorem completedFoldBind (step : Nat → σ → Eval (Sum σ Value))
+    (initial : σ) (count : Nat) (next : σ → Eval Value)
     (every : ∀ index, index < count → ∀ state, (step index state).completed = true)
     (done : ∀ state, (next state).completed = true) :
-    Eval.completed ((Eval.fold step initial count).bind next) = true := by
-  have finished := foldCompleted step initial count every
-  cases result : Eval.fold step initial count with
-  | ok state => exact done state
+    Eval.completed ((Eval.foldUntil step initial count).bind (resumeLoop next)) = true := by
+  let advance := fun index => Eval.foldUntil.resumeLoopStep (step index)
+  have finished := foldCompleted advance (.inl initial) count (by
+    intro index bound state
+    cases state with
+    | inl state => exact every index bound state
+    | inr _ => rfl)
+  change Eval.completed ((Eval.fold advance (.inl initial) count).bind (resumeLoop next)) = true
+  cases result : Eval.fold advance (.inl initial) count with
+  | ok outcome =>
+    cases outcome with
+    | inl state => exact done state
+    | inr _ => rfl
   | error failure => simp [result, Eval.completed] at finished
 
 abbrev LoopState := List Int × List (List Int)
@@ -731,6 +810,10 @@ def readLoopState : Value → Eval LoopState
   | .tuple [.tuple scalars, .tuple lists] => (integers scalars).bind fun scalars =>
       (intLists lists).bind fun lists => .ok (scalars, lists)
   | _ => .error .invalidValue
+
+def readLoopStep : Value → Eval (Sum LoopState Value)
+  | .loopExit value => .ok (.inr value)
+  | value => (readLoopState value).bind fun state => .ok (.inl state)
 
 def loopLocals (previous : Nat → Eval Value) (firstSlot intCount listCount : Nat)
     (state : LoopState) (slot : Nat) : Eval Value :=
@@ -873,9 +956,9 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
             let bound := loopLocals locals firstSlot intCount listCount
             let step := fun index state => (iterable.iterationElement index).bind fun item =>
               let bodyLocals := extend (bound state) elementSlot item
-              (body.eval input bodyLocals recursiveCall (index :: 2 :: path)).bind readLoopState
-            (Eval.fold step initial count).bind fun state =>
-              next.eval input (bound state) recursiveCall (3 :: path)
+              (body.eval input bodyLocals recursiveCall (index :: 2 :: path)).bind readLoopStep
+            (Eval.foldUntil step initial count).bind (resumeLoop fun state =>
+              next.eval input (bound state) recursiveCall (3 :: path))
   | .whileFold firstSlot intCount listCount index ascending boundary initial condition body next =>
       ((initial.eval input locals recursiveCall (0 :: path)).bind readLoopState).bind fun initial =>
         let bound := loopLocals locals firstSlot intCount listCount
@@ -883,11 +966,15 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
           let iterationLocals := bound frame.1
           ((condition.eval input iterationLocals recursiveCall (0 :: frame.2)).bind Value.asBool).bind fun test =>
             if test then
-              ((body.eval input iterationLocals recursiveCall (1 :: frame.2)).bind readLoopState).bind fun state =>
-                again (state, 2 :: frame.2)
-            else .ok frame.1
-        (Eval.finishLoop step (fun frame => rank index ascending boundary frame.1.1) (initial, 1 :: path)).bind fun state =>
-          next.eval input (bound state) recursiveCall (2 :: path)
+              ((body.eval input iterationLocals recursiveCall (1 :: frame.2)).bind readLoopStep).bind fun outcome =>
+                match outcome with
+                | .inl state => again (state, 2 :: frame.2)
+                | .inr value => .ok (.inr value)
+            else .ok (.inl frame.1)
+        (Eval.finishLoop step (fun frame => rank index ascending boundary frame.1.1) (initial, 1 :: path)).bind
+          (resumeLoop fun state => next.eval input (bound state) recursiveCall (2 :: path))
+  | .leaveLoop continuation =>
+      (continuation.eval input locals recursiveCall (0 :: path)).bind fun value => .ok (.loopExit value)
   | .callRecursive arguments =>
       ((arguments.eval input locals recursiveCall (0 :: path)).bind Value.asTuple).bind fun arguments =>
         (integers arguments).bind fun args =>
@@ -923,37 +1010,49 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
         (exceptionLeaves values).bind fun leaves => .ok (.exception (.group leaves))
   | .suppress exceptionSlot residualSlot selectors yes no =>
       ((locals exceptionSlot).bind Value.asException).bind fun exception =>
-        match exception.suppress selectors with
-        | none => yes.eval input locals recursiveCall (1 :: path)
-        | some residual => no.eval input (extend locals residualSlot (.exception residual)) recursiveCall (2 :: path)
+        if exception.hasForeignGroup then
+          if selectors.any exception.matches then yes.eval input locals recursiveCall (1 :: path)
+          else .error .invalidValue
+        else
+          match exception.suppress selectors with
+          | none => yes.eval input locals recursiveCall (1 :: path)
+          | some residual => no.eval input (extend locals residualSlot (.exception residual)) recursiveCall (2 :: path)
   | .splitGroup exceptionSlot matchedSlot residualSlot selectors yes no =>
       ((locals exceptionSlot).bind Value.optionalException).bind fun
         | none => no.eval input locals recursiveCall (2 :: path)
         | some caught =>
-          match caught.partition selectors with
-          | (some matched, residual) =>
-            let remaining := extend locals residualSlot (Value.fromException residual)
-            yes.eval input (extend remaining matchedSlot (.exception matched)) recursiveCall (1 :: path)
-          | (none, _) => no.eval input locals recursiveCall (2 :: path)
+          -- A foreign group can supply custom split or derive methods.
+          if caught.hasForeignGroup then .error .invalidValue
+          else
+            match caught.partition selectors with
+            | (some matched, residual) =>
+              let remaining := extend locals residualSlot (Value.fromException residual)
+              yes.eval input (extend remaining matchedSlot (.exception matched)) recursiveCall (1 :: path)
+            | (none, _) => no.eval input locals recursiveCall (2 :: path)
   | .mergeGroup residualSlot mergedSlot pending yes no =>
       ((locals residualSlot).bind Value.optionalException).bind fun residual =>
         (loadExceptions locals pending).bind fun pending =>
-          match ExceptionKind.merge (residual.toList ++ pending) with
-          | none => yes.eval input locals recursiveCall (1 :: path)
-          | some caught => no.eval input (extend locals mergedSlot (.exception caught)) recursiveCall (2 :: path)
+          let exceptions := residual.toList ++ pending
+          if exceptions.any ExceptionKind.hasForeignGroup then .error .invalidValue
+          else
+            match ExceptionKind.merge exceptions with
+            | none => yes.eval input locals recursiveCall (1 :: path)
+            | some caught => no.eval input (extend locals mergedSlot (.exception caught)) recursiveCall (2 :: path)
   | .handleException index selectors yes no =>
       match locals index with
       | .ok (.exception kind) =>
           if selectors.any kind.matches then yes.eval input locals recursiveCall (1 :: path) else no.eval input locals recursiveCall (2 :: path)
       | _ => .error .invalidValue
-  | .externalCall permitted registered raises diverges arguments returnTerm =>
+  | .externalCall permitted registered raises groupLeaves diverges arguments returnTerm =>
       (arguments.eval input locals recursiveCall (0 :: path)).bind fun _ =>
         if permitted then
           let callPath := 1 :: path
           let values := input.externalValues callPath
           let returned := returnTerm.eval { input with values } locals recursiveCall (2 :: path)
-          externalResult returned raises diverges registered (values.units 0)
-            (input.externalExceptionMatches callPath) (input.externalResponse callPath)
+          let additional := input.externalExceptionMatches callPath
+          let group := externalGroup groupLeaves additional
+          externalResult returned raises group diverges registered (values.units 0) additional
+            (input.externalResponse callPath)
         else .error .unallowedExternal
   | .importModule initializer =>
       if input.importCached (0 :: path) then .ok .unit
@@ -962,14 +1061,14 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
       (operand.eval input locals recursiveCall (0 :: path)).bind (Value.textMethod (input.textMethod method))
   | .callableParameter index returns => .ok (.callable fun _ args =>
       let values := input.callableResult index args
-      (Value.tupleElement returns (values.integer 0) (values.units 0)).bind Value.asScalar)
+      (returns.eval { input with values } locals recursiveCall []).bind (Value.asCallbackData 16))
   | .function firstSlot count body => .ok (.callable fun callPath args =>
-      let bound := argumentLocals locals firstSlot count args .unit ScalarValue.toValue
-      (body.eval input bound (fun _ => .error .loopLimit) callPath).bind Value.asScalar)
+      let bound := argumentLocals locals firstSlot count args .unit (CallbackData.toValue 16)
+      (body.eval input bound (fun _ => .error .loopLimit) callPath).bind (Value.asCallbackData 16))
   | .invoke callee arguments =>
       (callee.eval input locals recursiveCall (0 :: path)).bind fun callee =>
         ((arguments.eval input locals recursiveCall (1 :: path)).bind Value.asTuple).bind fun arguments =>
-          (scalars arguments).bind fun args => callee.invoke (2 :: path) args
+          (Eval.mapM (Value.asCallbackData 16) arguments).bind fun args => callee.invoke (2 :: path) args
   | .assertionsEnabled => .ok (.bool input.assertionsEnabled)
   | .allowRaises ordinary grouped body =>
       Eval.attempt Except.ok
@@ -1026,6 +1125,18 @@ private def Kind.underlying : Kind → Kind
 private def Kind.isScalar : Kind → Bool
   | .int | .bool | .unit | .sequence _ => true
   | _ => false
+
+private def Kind.isCallbackData : Nat → Kind → Bool
+  | 0, _ => false
+  | fuel + 1, kind =>
+    match kind with
+    | .tuple members => members.all (Kind.isCallbackData fuel)
+    | .record _ _ fields => fields.all (fun (_, field) => field.isCallbackData fuel)
+    | .optional item => item.isCallbackData fuel
+    | .result success failure => success.isCallbackData fuel && failure.isCallbackData fuel
+    | .variadic item | .frozenSet item => item.isScalar
+    | .map key item => key.isScalar && item.isScalar
+    | kind => kind.isScalar
 
 private def optionalKind : Kind → Kind
   | .optional element => .optional element
@@ -1126,8 +1237,8 @@ private def annotation (records : Records) (fuel : Nat) (json : Json) : Except S
       unless (← kindOf parameters) == "list" do throw "Expected callable argument types"
       let returns ← annotation records fuel result
       let types ← (← parameters.getObjValAs? (List Json) "elements").mapM (annotation records fuel)
-      unless types.length <= 16 && types.all Kind.isScalar && returns.isScalar do
-        throw "Expected a scalar callback signature"
+      unless types.length <= 16 && types.all (Kind.isCallbackData 16) && returns.isCallbackData 16 do
+        throw "Expected an immutable data callback signature"
       return if effectful then .effectCallable types returns else .pureCallable types returns
     if name == some "Result" || name == some "FrozenMap" then
       let [left, right] := elements | throw "Expected two type arguments"
@@ -1277,7 +1388,7 @@ private def symbolicValue (fuel : Nat) (kind : Kind) : StateM Nat Term := do
   | .pureCallable _ returns => do
     let index ← get
     modify (· + 1)
-    return .callableParameter index returns
+    return .callableParameter index ((symbolicValue fuel returns).run' 0)
   | .never | .exception | .range | .localList _ _ | .effectCallable _ _ => pure .fallthrough
   | .tuple members => do
     let terms ← members.mapM (symbolicValue fuel)
@@ -1532,6 +1643,16 @@ private def Flow.afterContext (flow : Flow) (leave : Context → Context) : Flow
 private def functionExit (kind : Kind) : Flow :=
   { next := fun _ _ => pure (if kind == .unit then .unit else .fallthrough) }
 
+private def Flow.loopBody (flow : Flow) (outside : Context)
+    (advance onBreak : Continuation) : Flow :=
+  let restore := fun state : Context => { state with loopListScope := outside.loopListScope }
+  { next := advance
+    onContinue := some advance
+    onBreak := some fun state fuel => do
+      return .leaveLoop (← onBreak (restore state) fuel)
+    onReturn := some fun state fuel value => do
+      return .leaveLoop (← flow.returnValue (restore state) fuel value) }
+
 private def resolveTarget (context : Context) (callee : Json) :
     Except String (Option String × String × Binding) := do
   let lookup := fun name => do
@@ -1739,12 +1860,15 @@ private def decodeApiCall (context : Context) (moduleName : Option String) (name
     let result ← apiKind 16 (← operation.getObjVal? "returns")
     let effects ← operation.getObjValAs? (List String) "external"
     let permitted := effects.all context.allowedExternal.contains
-    let raises ← (← operation.getObjValAs? (List String) "raises").mapM fun name => do
+    let decodeException := fun name : String => do
       let ["builtins", builtin] := name.splitOn "." | throw "Unsupported API exception"
       builtinException context builtin
+    let raises ← (← operation.getObjValAs? (List String) "raises").mapM decodeException
+    let groupLeaves ← (← operation.getObjValAs? (List String) "group_leaves").mapM decodeException
     let diverges ← operation.getObjValAs? Bool "diverges"
     let returned := (symbolicValue 40 result).run' 0
-    return some (result, .externalCall permitted registered raises diverges (tupleTerms arguments) returned)
+    return some (result, .externalCall permitted registered raises groupLeaves diverges
+      (tupleTerms arguments) returned)
   throw "Arguments do not match a modeled API signature"
 
 private def exceptionClass (fuel : Nat) (context : Context) (expression : Json) :
@@ -2022,8 +2146,8 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let items := scope.items
     let formals ← parameters records function
     let kind ← annotation records 8 (← function.getObjVal? "returns")
-    unless formals.all (fun (_, parameter) => parameter.isScalar) && kind.isScalar do
-      throw "Expected a callback with a scalar signature"
+    unless formals.all (fun (_, parameter) => parameter.isCallbackData 16) && kind.isCallbackData 16 do
+      throw "Expected an immutable data callback signature"
     let firstSlot := context.nextSlot + 16
     let (body, ranking) ← decodeCallee context key items records function formals firstSlot kind fuel
     let body := match ranking with
@@ -2145,7 +2269,7 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
           return (.sequence .text, .textMethod (if method == "strip" then .strip else .lower) receiver)
     let (importModule, name, binding) ← resolveTarget context callee
     if let .builtinPrint := binding then
-      return (.unit, .externalCall (context.allowedExternal.contains "console") false [.os, .value]
+      return (.unit, .externalCall (context.allowedExternal.contains "console") false [.os, .value] []
         false (tupleTerms (values.map Prod.snd)) .unit)
     if let .builtinOpen := binding then
       let some operation ← decodeApiCall context (some "io") "open" callee args values
@@ -2437,26 +2561,29 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
       let firstSlot := loopContext.nextSlot
       let bodyContext := (loopContext.withLoopSlots carried).withListSlots owners
       let elementSlot := bodyContext.nextSlot
-      let carriesLocals := !carried.isEmpty || !owners.isEmpty
-      let endIteration : Continuation := fun state _ =>
-        if carriesLocals then carryLoopState carried owners state else pure .unit
-
       let iterationContext := { (bodyContext.bindLocal target elementKind) with
         loopListScope := some (firstSlot, owners) }
-      let iteration ← decodeBlock iterationContext kind fuel body
-        { next := endIteration
-          onContinue := some endIteration
-          onReturn := some fun _ _ _ => throw "Return from a variable-length loop is unsupported" }
       -- The statement can leave the target bound to its final or failing item.
       -- The continuation must not use the target until it is assigned again.
       let afterLoop := { bodyContext with
         nextSlot := elementSlot + 1
         symbols := bodyContext.symbols.filter fun (name, _) => name != target }
       let finished ← exhausted afterLoop fuel
-      let iterations ← if carriesLocals then
-        pure (.forFold (.slot iterator) firstSlot carried.length owners.length elementSlot
-          (← carryLoopState carried owners loopContext) iteration finished)
-      else flow.bindAction afterLoop fuel (.forEach (.slot iterator) elementSlot iteration) finished
+      if carried.isEmpty && owners.isEmpty then
+        let complete : Continuation := fun _ _ => pure .unit
+        let simple := decodeBlock iterationContext kind fuel body
+          { next := complete
+            onContinue := some complete
+            onReturn := some fun _ _ _ => throw "An early return needs the loop continuation" }
+        if let .ok iteration := simple then
+          let iterations ← flow.bindAction afterLoop fuel (.forEach (.slot iterator) elementSlot iteration) finished
+          return ← flow.bindAction context fuel value iterations
+      unless flow.onRaise.isNone do throw "A handler could observe an early loop exit"
+      let advance : Continuation := fun state _ => carryLoopState carried owners state
+      let iteration ← decodeBlock iterationContext kind fuel body
+        (flow.loopBody loopContext advance next)
+      let iterations := Term.forFold (.slot iterator) firstSlot carried.length owners.length elementSlot
+        (← carryLoopState carried owners loopContext) iteration finished
       return ← flow.bindAction context fuel value iterations
     let condition ← statement.getObjVal? "condition"
     let literalTrue := (kindOf condition).toOption == some "constant" &&
@@ -2467,7 +2594,8 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
       return .diverge
     if flow.onRaise.isNone then
       if let some (name, ascending, boundary) := whileRanking condition then
-        let compiled := decodeRankedWhile context kind fuel body condition name ascending boundary exhausted
+        let compiled := decodeRankedWhile context kind fuel body condition name ascending boundary
+          flow next exhausted
         if let .ok program := compiled then return program
     decodeWhile context kind fuel body condition 3 flow next exhausted
   | "break" =>
@@ -2586,7 +2714,7 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
       && ((value.getObjVal? "callee").bind loadedName).toOption == some "print"
     if isPrint && !context.allowedExternal.contains "console" then
       -- Keep unsupported arguments in unreachable print statements opaque.
-      return .externalCall false false [] false .unit .unit
+      return .externalCall false false [] [] false .unit .unit
     let (_, first) ← decodeTerm context 32 value
     if flow.onRaise.isNone then return .sequence first (← next context fuel)
     flow.bindAction context fuel first (← next { context with nextSlot := context.nextSlot + 1 } fuel)
@@ -2607,20 +2735,18 @@ private partial def decodeFor (context : Context) (kind : Kind) (fuel : Nat)
 
 private partial def decodeRankedWhile (context : Context) (kind : Kind) (fuel : Nat)
     (body : List Json) (condition : Json) (name : String) (ascending : Bool) (boundary : Int)
-    (exhausted : Continuation) : Except String Term := do
+    (flow : Flow) (onBreak exhausted : Continuation) : Except String Term := do
   let assigned ← localNames 32 body
-  let carried := carryLocals assigned context
+  let carried := carryLocals (name :: assigned) context
   let some (_, index) := carried.zipIdx.find? (fun (candidate, _) => name == candidate)
-    | throw "The loop condition needs an updated ranking variable"
+    | throw "The loop condition needs a bound ranking variable"
   let owners ← carriedLists context body assigned
   let initial ← carryLoopState carried owners context
   let stepContext := (context.withLoopSlots carried).withListSlots owners
   let test ← expect .bool (← decodeTerm stepContext 32 condition)
   let advance : Continuation := fun state _ => carryLoopState carried owners state
   let iteration ← decodeBlock { stepContext with loopListScope := some (context.nextSlot, owners) } kind fuel body
-      { next := advance
-        onContinue := some advance
-        onReturn := some fun _ _ _ => throw "Return from a ranked loop is unsupported" }
+    (flow.loopBody context advance onBreak)
   let next ← exhausted stepContext fuel
   return .whileFold context.nextSlot carried.length owners.length index ascending boundary initial test iteration next
 
@@ -2767,7 +2893,7 @@ end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 14 do
+  unless (← request.getObjValAs? Nat "version") == 15 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"

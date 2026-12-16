@@ -3,9 +3,10 @@ attribute [efct_ast_simps]
   EfctAst.bindError EfctAst.completedIf EfctAst.completedOk EfctAst.completedError EfctAst.attemptIf
   EfctAst.attemptOk EfctAst.attemptRaised EfctAst.attemptDiverged EfctAst.permitDivergenceIf
   EfctAst.permitDiverged EfctAst.permitDivergenceOk EfctAst.externalResult EfctAst.Value.invoke
-  EfctAst.ExceptionKind.selectorName EfctAst.Value.appendItem EfctAst.intLists
-  EfctAst.readLoopState EfctAst.loopLocals EfctAst.argumentLocals EfctAst.ScalarValue.toValue
-  EfctAst.Value.asScalar EfctAst.scalars
+  EfctAst.ExceptionKind.selectorName EfctAst.ExceptionKind.hasForeignGroup EfctAst.externalGroup
+  EfctAst.Value.appendItem EfctAst.intLists
+  EfctAst.readLoopState EfctAst.readLoopStep EfctAst.loopLocals EfctAst.argumentLocals
+  EfctAst.CallbackData.toValue EfctAst.Value.asCallbackData EfctAst.Eval.mapM List.map_cons List.map_nil
   EfctAst.Value.textMethod EfctAst.Value.exceptionString EfctAst.ExceptionKind.keyRepr
   EfctAst.Value.asInt EfctAst.Value.asBool EfctAst.Value.isNone EfctAst.Value.unwrap
   EfctAst.Value.resultIsOk EfctAst.Value.resultPayload EfctAst.Value.asKey EfctAst.Value.freeze
