@@ -12,6 +12,7 @@ use efct_model::Diagnostic;
 use efct_protocol::{ProjectEnvelope, ProtocolEnvelope};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const EXPERIMENTAL_LEAN_BIN: Option<&str> = option_env!("EFCT_EXPERIMENTAL_LEAN_BIN");
 const MAX_LEAN_AST_BYTES: usize = 128 * 1024;
@@ -91,6 +92,7 @@ pub struct ProjectRuntimeAnalysis {
 pub struct PreparedModule {
     filename: String,
     imports: Vec<String>,
+    source_ast: Option<Arc<str>>,
     state: PreparedModuleState,
 }
 
@@ -155,13 +157,18 @@ pub fn prepare(envelope: ProtocolEnvelope) -> Result<PreparedModule, String> {
     }
     let filename = envelope.filename.clone();
     let imports = module_imports(&envelope)?;
-    let state = match lowering::lower(envelope) {
+    let source_ast = EXPERIMENTAL_LEAN_BIN
+        .and_then(|_| serde_json::to_string(&envelope).ok())
+        .filter(|ast| ast.len() <= MAX_LEAN_AST_BYTES)
+        .map(Arc::from);
+    let state = match lowering::lower(envelope, source_ast.clone()) {
         Ok(module) => PreparedModuleState::Ready(module),
         Err(diagnostics) => PreparedModuleState::Rejected(diagnostics),
     };
     Ok(PreparedModule {
         filename,
         imports,
+        source_ast,
         state,
     })
 }

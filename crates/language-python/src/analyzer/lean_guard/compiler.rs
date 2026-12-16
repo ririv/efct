@@ -352,6 +352,7 @@ mod tests {
             builtin_range: true,
             builtin_exceptions: true,
             allowed_external: &[],
+            allowed_effect_variables: &[],
             allow_divergence: false,
             allowed_raises: &[],
             allowed_group_leaves: &[],

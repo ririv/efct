@@ -18,7 +18,8 @@ initializer. In small projects the request
 includes the available project module ASTs. Lean resolves direct same-module
 calls and absolute project imports from those ASTs, including both `from
 module import function as alias` and `import module as alias`. Calls require
-unambiguous bindings and explicit positional arguments. Lean can prove
+unambiguous bindings and explicit positional arguments. The snapshot also
+includes modules that define only constants or exception classes. Lean can prove
 termination of direct and mutual recursion with integer arguments and
 integer, Boolean, or `None` results when a natural-number measure strictly
 decreases on every reachable recursive call.
@@ -33,7 +34,9 @@ reuses its cached module. An uncached import also checks the effects of
 the imported initializer.
 
 The evaluator covers exact integers, Booleans, `None`, strings, bytes,
-optional values written as `T | None` over supported types, and fixed tuples.
+optional values written as `T | None` or `typing.Optional[T]` over supported
+types, and fixed tuples. A homogeneous fixed tuple can satisfy a variadic
+tuple annotation.
 The evaluator can construct frozen slotted records and read their fields.
 It also checks closed `Result` matches over `efct.Ok` and `efct.Err`.
 For `FrozenMap` with scalar keys and values, it models duplicate keys during
@@ -72,9 +75,14 @@ raising expression into the handler. A finalizer runs before a pending return,
 exception, `break`, or `continue` takes effect. A return expression is evaluated
 before the finalizer. Assertions are checked both with and without CPython
 optimization. The evaluator partitions modeled exception group leaves for
-`except*` and `contextlib.suppress`. The model tracks exception classes and
-explicit string messages. For modeled single exceptions it can also check
-`str(error)` in a handler.
+`except*` and `contextlib.suppress`. A `suppress` manager starts protecting
+code after its arguments evaluate and binds `None` when it has an `as` target.
+The model tracks constructed exception instances, their classes, and explicit
+string messages. It evaluates an explicit raise cause after evaluating the
+primary exception. A bare `raise` outside a locally known handler can reach
+an exception active in the caller. The evaluator models `str(error)` on known
+single exceptions and allows arbitrary text for the rendering of a modeled
+exception group.
 
 Lean checks that all evaluation outcomes conform to the declaration for
 every allowed input. This can include permitted built-in and project-defined
@@ -95,8 +103,10 @@ checks escaping groups against their leaf declarations and accounts for
 the subclasses an external boundary may raise.
 The evaluator can invoke certified callbacks on immutable data, including
 tuples and `Result` values, and specialize a higher-order call to a known
-project function. The model gives repeated calls to the same pure callback
-with equal arguments equal results.
+project function. A generic `EffectCallable` can return, raise, or diverge.
+Lean tracks its effect variable through invocation and checks the concrete
+effects when the caller supplies a known callback. The model gives repeated
+calls to the same pure callback with equal arguments equal results.
 For exact strings, it models `strip` and `lower`
 as total deterministic transformations whose contents are unconstrained. The evaluator defines signed
 integer division, modulo, positive and negative tuple indices, and evaluation

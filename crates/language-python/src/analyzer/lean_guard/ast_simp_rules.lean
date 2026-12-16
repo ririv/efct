@@ -1,8 +1,9 @@
 attribute [efct_ast_simps]
   EfctAst.Term.eval EfctAst.Arithmetic.eval EfctAst.Relation.eval EfctAst.bindIf EfctAst.bindOk
   EfctAst.bindError EfctAst.completedIf EfctAst.completedOk EfctAst.completedError EfctAst.attemptIf
-  EfctAst.attemptOk EfctAst.attemptRaised EfctAst.attemptDiverged EfctAst.permitDivergenceIf
-  EfctAst.permitDiverged EfctAst.permitDivergenceOk EfctAst.externalResult EfctAst.Value.invoke
+  EfctAst.attemptOk EfctAst.attemptRaised EfctAst.attemptDiverged EfctAst.attemptCallbackDiverged
+  EfctAst.permitDivergenceIf EfctAst.permitDiverged EfctAst.permitCallbackDiverged
+  EfctAst.permitDivergenceOk EfctAst.externalResult EfctAst.Value.invoke
   EfctAst.ExceptionKind.selectorName EfctAst.ExceptionKind.hasForeignGroup EfctAst.externalGroup
   EfctAst.Value.appendItem EfctAst.intLists
   EfctAst.readLoopState EfctAst.readLoopStep EfctAst.testLoop EfctAst.loopLocals EfctAst.argumentLocals
@@ -22,7 +23,7 @@ attribute [efct_ast_simps]
   List.length_append List.cons_append List.nil_append Int.natCast_add Int.ofNat_zero
   Int.ofNat_eq_natCast Int.toNat_natCast Int.sub_zero Int.zero_sub Int.mul_one Int.zero_add
   Int.add_zero Nat.succ.injEq Nat.succ_ne_zero Bool.false_eq_true Bool.true_and Bool.false_and
-  Bool.not_true Bool.not_false decide_true decide_false if_true if_false List.any_cons List.any_nil
+  Bool.not_true Bool.not_false decide_true decide_false if_true if_false ite_self List.any_cons List.any_nil
   Bool.true_or Bool.false_or Bool.or_true Bool.or_false Bool.and_true Bool.and_false
   EfctAst.ExceptionKind.matches EfctAst.ExceptionKind.allowed List.all_cons List.all_nil
   EfctAst.ExceptionKind.partition EfctAst.ExceptionKind.suppress EfctAst.ExceptionKind.merge

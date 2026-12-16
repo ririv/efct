@@ -15,11 +15,10 @@ mod statements;
 
 use module_contract::{ClassifiedModuleStatement, module_import_statements};
 
-pub fn lower(envelope: ProtocolEnvelope) -> Result<Module, Vec<Diagnostic>> {
-    let source_ast = crate::EXPERIMENTAL_LEAN_BIN
-        .and_then(|_| serde_json::to_string(&envelope).ok())
-        .filter(|ast| ast.len() <= crate::MAX_LEAN_AST_BYTES)
-        .map(std::sync::Arc::from);
+pub fn lower(
+    envelope: ProtocolEnvelope,
+    source_ast: Option<std::sync::Arc<str>>,
+) -> Result<Module, Vec<Diagnostic>> {
     let efct_protocol::SourceLanguage::Python { root, .. } = envelope.language else {
         return Err(vec![Diagnostic::error(
             "P0002",

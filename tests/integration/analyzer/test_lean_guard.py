@@ -959,6 +959,94 @@ def test_ast_exception_handler_knows_division_failed(recovery_divisor: str) -> N
         assert_rejected(result, "ZeroDivisionError")
 
 
+@pytest.mark.parametrize("message", ["expected", "unexpected"])
+def test_ast_preserves_an_exception_instance_constructed_before_raise(message: str) -> None:
+    result = diagnostics(
+        f"""import efct
+
+@efct.pure()
+def calculate(cause: None) -> int:
+    pending = ValueError({message!r})
+    try:
+        raise pending from cause
+    except ValueError as caught:
+        return 1 // (1 if str(caught) == 'expected' else 0)
+"""
+    )
+    if LEAN_ENABLED and message == "expected":
+        assert result == []
+    else:
+        assert_rejected(result, "ZeroDivisionError")
+
+
+def test_ast_resolves_exceptions_from_a_module_without_functions(tmp_path: Path) -> None:
+    (tmp_path / "failure_types.py").write_text("class DataError(ValueError):\n    pass\n", encoding="utf-8")
+    (tmp_path / "application.py").write_text(
+        """from efct import partial, pure
+from failure_types import DataError
+
+@pure(partial.Raise(DataError))
+def fail() -> None:
+    raise DataError('data')
+
+@pure()
+def recover() -> str:
+    try:
+        fail()
+    except ValueError as error:
+        return str(error)
+    return 'no exception'
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from application import recover; assert recover() == 'data'"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_ast_bare_raise_can_reraise_a_callers_exception() -> None:
+    result = diagnostics(
+        """import efct
+
+@efct.pure(efct.partial.Raise(RuntimeError))
+def reraise() -> None:
+    try:
+        pass
+    finally:
+        raise
+"""
+    )
+    if LEAN_ENABLED:
+        assert [(item["code"], item["function"]) for item in result] == [("P1601", "reraise")]
+    else:
+        assert result == []
+
+
+@pytest.mark.parametrize("selector", ["IndexError", "ValueError"])
+def test_ast_outer_suppression_handles_inner_setup_and_preserves_outer_target(selector: str) -> None:
+    result = diagnostics(
+        f"""import efct
+from contextlib import suppress
+
+@efct.pure()
+def calculate() -> int:
+    with suppress({selector}) as entered, suppress(()[0]):
+        raise TypeError('body never entered')
+    return 1 // (1 if entered is None else 0)
+"""
+    )
+    if LEAN_ENABLED and selector == "IndexError":
+        assert result == []
+    else:
+        assert_rejected(result, "ZeroDivisionError" if selector == "IndexError" else "IndexError")
+
+
 def test_ast_exception_handler_does_not_catch_other_exception_types() -> None:
     result = diagnostics(
         fixture(
@@ -1412,11 +1500,9 @@ def calculate(value: int) -> int:
 """
     )
     if LEAN_ENABLED:
-        failed = [(item["code"], item["function"]) for item in result]
-        expected = [("P1601", "apply")]
-        if adjustment == 0:
-            expected.append(("P1601", "calculate"))
-        assert failed == expected
+        assert [(item["code"], item["function"]) for item in result] == (
+            [] if adjustment == 1 else [("P1601", "calculate")]
+        )
     else:
         assert_rejected(result, "ZeroDivisionError")
 
@@ -1459,13 +1545,38 @@ def calculate(value: str) -> int:
 """
     )
     if LEAN_ENABLED:
-        failed = [(item["code"], item["function"]) for item in result]
-        expected = [("P1601", "apply")]
-        if not suffix:
-            expected.append(("P1601", "calculate"))
-        assert failed == expected
+        assert [(item["code"], item["function"]) for item in result] == (
+            [] if suffix else [("P1601", "calculate")]
+        )
     else:
         assert_rejected(result, "ZeroDivisionError")
+
+
+@pytest.mark.parametrize("contract", ['effects("clock")', "pure()"])
+def test_ast_checks_a_concrete_callback_effect_after_generic_specialization(contract: str) -> None:
+    result = diagnostics(
+        f"""import efct
+from time import time_ns
+
+@efct.effects
+def invoke[E: efct.EffectSet](callback: efct.EffectCallable[[int], int, E], number: int) -> int:
+    return callback(number)
+
+@efct.effects('clock')
+def read(number: int) -> int:
+    return time_ns() + number
+
+@efct.{contract}
+def calculate(number: int) -> int:
+    return invoke(read, number)
+"""
+    )
+    if contract == 'effects("clock")':
+        assert result == []
+    elif LEAN_ENABLED:
+        assert [(item["code"], item["function"]) for item in result] == [("P1601", "calculate")]
+    else:
+        assert_rejected(result, "undeclared effect clock")
 
 
 @pytest.mark.parametrize("offset", [1, 0])
@@ -1726,6 +1837,24 @@ divide({divisor})
     if expected:
         expected = "P1601" if LEAN_ENABLED else "Module initialization contains undeclared partial behavior"
         assert expected in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("include_value_error", [True, False])
+def test_ast_checks_the_bound_for_a_sequence_of_console_calls(include_value_error: bool) -> None:
+    extra = ', "raise:builtins.ValueError"' if include_value_error else ""
+    body = "\n".join(f"    print({index})" for index in range(6))
+    result = diagnostics(
+        f"""import efct
+
+@efct.effects("console", "raise:builtins.OSError"{extra})
+def report() -> None:
+{body}
+"""
+    )
+    if include_value_error:
+        assert result == []
+    else:
+        assert_rejected(result, "ValueError")
 
 
 @pytest.mark.parametrize("adjustment", [1, 0])

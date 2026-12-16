@@ -15,7 +15,7 @@ inductive Kind where
   | map (key item : Kind)
   | frozenSet (element : Kind)
   | pureCallable (parameters : List Kind) (returns : Kind)
-  | effectCallable (parameters : List Kind) (returns : Kind)
+  | effectCallable (parameters : List Kind) (returns : Kind) (effectVariable : String)
   | resultVariant (success : Bool) (payload : Kind)
   | exception | opaque
   | range
@@ -37,11 +37,13 @@ inductive Relation where
 inductive ExceptionKind where
   | base | arithmetic | zeroDivision | lookup | index | key | assertion
   | os | runtime | notImplemented | value | typeError
+  | otherBaseException
   | group (leaves : List ExceptionKind)
   | withMessage (kind : ExceptionKind) (units : List Nat) (quoted : Bool)
   | custom (name : String × String) (ancestors : List (String × String)) (base : ExceptionKind)
   | registered (family : ExceptionKind) (additionalMatches : List (String × String))
   | registeredGroup (leafFamilies : List ExceptionKind) (additionalMatches : List (String × String))
+  | callback (effectVariable : String) (exception : ExceptionKind)
   deriving ToExpr
 
 def sameExceptionName (left right : String × String) : Bool :=
@@ -66,12 +68,14 @@ def ExceptionKind.selectorName : ExceptionKind → Option (String × String)
 
 def ExceptionKind.matches : ExceptionKind → ExceptionKind → Bool
   | .withMessage kind _ _, selector => kind.matches selector
+  | .callback _ kind, selector => kind.matches selector
   | .registered family additional, selector =>
       family.matches selector || selector.selectorName.any (fun name => additional.any (sameExceptionName name))
   | .registeredGroup _ additional, selector =>
       selector.selectorName.any (fun name => additional.any (sameExceptionName name))
   | .custom name parents _, .custom expected _ _ => sameExceptionName name expected || parents.any (sameExceptionName expected)
-  | .custom _ _ base, selector => base.matches selector
+  | .custom _ _ parentKind, selector => parentKind.matches selector
+  | .otherBaseException, _ => false
   | _, .base
   | .arithmetic, .arithmetic | .zeroDivision, .arithmetic | .zeroDivision, .zeroDivision
   | .lookup, .lookup | .index, .lookup | .key, .lookup | .index, .index | .key, .key
@@ -118,18 +122,21 @@ def ExceptionKind.merge : List ExceptionKind → Option ExceptionKind
   | [exception] => some exception
   | exceptions => some (.group (exceptions.flatMap ExceptionKind.leaves))
 
-def ExceptionKind.allowed (ordinary grouped : List ExceptionKind) : ExceptionKind → Bool
+def ExceptionKind.allowed (ordinary grouped : List ExceptionKind) (variables : List String) :
+    ExceptionKind → Bool
   | .group leaves | .registeredGroup leaves _ => leaves.all (fun leaf => grouped.any leaf.matches)
+  | .callback effectName _ => variables.any (· == effectName)
   | caught => ordinary.any caught.matches
 
 def ExceptionKind.hasForeignGroup : ExceptionKind → Bool
-  | .registeredGroup .. => true
+  | .registeredGroup .. | .callback .. | .otherBaseException => true
   | .withMessage kind _ _ => kind.hasForeignGroup
   | _ => false
 
 inductive Failure where
   | raised (exception : ExceptionKind)
-  | unallowedExternal | diverged | loopLimit | fallthrough | invalidValue
+  | unallowedExternal | diverged | callbackDiverged (effectVariable : String)
+  | loopLimit | fallthrough | invalidValue
 
 abbrev Eval := Except Failure
 
@@ -180,6 +187,8 @@ structure Inputs where
   externalResponse : ExecutionPath → Nat
   externalValues : ExecutionPath → SymbolicValues
   externalExceptionMatches : ExecutionPath → List (String × String)
+  callbackException : ExecutionPath → ExceptionKind
+  ambientException : ExecutionPath → Option ExceptionKind
   importCached : ExecutionPath → Bool
 
 structure LoopLayout where
@@ -236,6 +245,7 @@ inductive Term where
   | sequence (first next : Term)
   | attempt (index : Nat) (action success handler : Term)
   | exception (kind : ExceptionKind)
+  | ambientException
   | describedException (kind : ExceptionKind) (message : Term)
   | exceptionString (value : Term)
   | raiseException (value : Term)
@@ -249,11 +259,12 @@ inductive Term where
   | importModule (initializer : Term)
   | textMethod (method : TextMethod) (operand : Term)
   | callableParameter (slot : Nat) (returns : Term)
+  | effectCallableParameter (effectVariable : String) (permitted : Bool) (returns : Term)
   | function (firstSlot count : Nat) (body : Term)
   | invoke (callee arguments : Term)
   | assertionsEnabled
-  | allowRaises (ordinary grouped : List ExceptionKind) (body : Term)
-  | allowDivergence (body : Term)
+  | allowRaises (ordinary grouped : List ExceptionKind) (variables : List String) (body : Term)
+  | allowDivergence (concrete : Bool) (variables : List String) (body : Term)
   | diverge
   | loopLimit
   | fallthrough
@@ -370,9 +381,10 @@ def Value.resultIsOk : Value → Eval Value
   | .result success _ => .ok (.bool success)
   | _ => .error .invalidValue
 
-def Value.exceptionString (repr : List Nat → List Nat) : Value → Eval Value
+def Value.exceptionString (repr : List Nat → List Nat) (groupText : List Nat) : Value → Eval Value
   | .exception (.withMessage _ units quoted) =>
     .ok (.immutableSequence .text (if quoted then repr units else units))
+  | .exception (.group _) => .ok (.immutableSequence .text groupText)
   | _ => .error .invalidValue
 
 def Value.textMethod (method : List Nat → List Nat) : Value → Eval Value
@@ -479,11 +491,16 @@ def makeRange (start stop step : Int) : Eval Value :=
 
 def Value.iterationCount : Value → Eval Nat
   | .range _ _ count | .variadic _ count _ _ => .ok count
+  | .tuple items => .ok items.length
   | _ => .error .invalidValue
 
 def Value.iterationElement : Value → Nat → Eval Value
   | .range start step _, position => .ok (.int (start + Int.ofNat position * step))
   | .variadic kind _ integer units, position => tupleElement kind (integer position) (units position)
+  | .tuple items, position =>
+    match items[position]? with
+    | some value => .ok value
+    | none => .error .invalidValue
   | _, _ => .error .invalidValue
 
 -- Normalize negative Python indices before looking up a tuple element.
@@ -581,24 +598,37 @@ theorem attemptIf (condition : Prop) [Decidable condition] (yes no : Eval α)
       (if condition then Eval.attempt success handler yes else Eval.attempt success handler no) := by
   by_cases holds : condition <;> simp [holds]
 
-def Eval.permitDivergence : Eval Value → Eval Value
-  | .error .diverged => .ok .unit
+def Eval.permitDivergence (concrete : Bool) (variables : List String) : Eval Value → Eval Value
+  | .error .diverged => if concrete then .ok .unit else .error .diverged
+  | .error (.callbackDiverged effectName) =>
+    if concrete || variables.any (· == effectName) then .ok .unit else .error (.callbackDiverged effectName)
   | result => result
 
-theorem permitDivergenceIf (condition : Prop) [Decidable condition]
+theorem permitDivergenceIf (concrete : Bool) (variables : List String)
+    (condition : Prop) [Decidable condition]
     (yes no : Eval Value) :
-    Eval.permitDivergence (if condition then yes else no) =
-      (if condition then yes.permitDivergence else no.permitDivergence) := by
+    Eval.permitDivergence concrete variables (if condition then yes else no) =
+      (if condition then yes.permitDivergence concrete variables else no.permitDivergence concrete variables) := by
   by_cases holds : condition <;> simp [holds]
 
-theorem permitDiverged :
-    Eval.permitDivergence (.error .diverged) = .ok .unit := rfl
+theorem permitDiverged (concrete : Bool) (variables : List String) :
+    Eval.permitDivergence concrete variables (.error .diverged) =
+      (if concrete then .ok .unit else .error .diverged) := rfl
 
-theorem permitDivergenceOk (value : Value) :
-    Eval.permitDivergence (.ok value) = .ok value := rfl
+theorem permitCallbackDiverged (concrete : Bool) (variables : List String) (effectName : String) :
+    Eval.permitDivergence concrete variables (.error (.callbackDiverged effectName)) =
+      (if concrete || variables.any (· == effectName) then .ok .unit
+        else .error (.callbackDiverged effectName)) := rfl
+
+theorem permitDivergenceOk (concrete : Bool) (variables : List String) (value : Value) :
+    Eval.permitDivergence concrete variables (.ok value) = .ok value := rfl
 
 theorem attemptDiverged (success : α → Eval β) (handler : ExceptionKind → Eval β) :
     Eval.attempt success handler (.error .diverged) = .error .diverged := rfl
+
+theorem attemptCallbackDiverged (success : α → Eval β) (handler : ExceptionKind → Eval β)
+    (effectName : String) :
+    Eval.attempt success handler (.error (.callbackDiverged effectName)) = .error (.callbackDiverged effectName) := rfl
 
 def Eval.iterate (step : Nat → Eval Value) : Nat → Eval Value
   | 0 => .ok .unit
@@ -1038,12 +1068,16 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
         (fun kind => handler.eval input (extend locals index (.exception kind)) recursiveCall (2 :: path))
         (action.eval input locals recursiveCall (0 :: path))
   | .exception kind => .ok (.exception kind)
+  | .ambientException =>
+    let missing := ExceptionKind.withMessage .runtime (efct_literal_units "No active exception to reraise") false
+    .ok (.exception ((input.ambientException path).getD missing))
   | .describedException kind message =>
       (message.eval input locals recursiveCall (0 :: path)).bind fun
         | .immutableSequence .text units => .ok (.exception (.withMessage kind units kind.keyRepr))
         | _ => .error .invalidValue
   | .exceptionString value =>
-      (value.eval input locals recursiveCall (0 :: path)).bind (Value.exceptionString (input.textMethod .repr))
+      (value.eval input locals recursiveCall (0 :: path)).bind
+        (Value.exceptionString (input.textMethod .repr) ((input.externalValues (1 :: path)).units 0))
   | .raiseException term =>
       (term.eval input locals recursiveCall (0 :: path)).bind fun
         | .exception kind => .error (.raised kind)
@@ -1105,6 +1139,15 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
   | .callableParameter index returns => .ok (.callable fun _ args =>
       let values := input.callableResult index args
       (returns.eval { input with values } locals recursiveCall []).bind (Value.asCallbackData 16))
+  | .effectCallableParameter effectName permitted returns => .ok (.callable fun callPath _ =>
+      if permitted then
+        if input.externalResponse callPath = 0 then
+          let values := input.externalValues callPath
+          (returns.eval { input with values } locals recursiveCall (0 :: callPath)).bind (Value.asCallbackData 16)
+        else if input.externalResponse callPath = 1 then
+          .error (.raised (.callback effectName (input.callbackException callPath)))
+        else .error (.callbackDiverged effectName)
+      else .error .unallowedExternal)
   | .function firstSlot count body => .ok (.callable fun callPath args =>
       let bound := argumentLocals locals firstSlot count args .unit (CallbackData.toValue 16)
       (body.eval input bound (fun _ => .error .loopLimit) callPath).bind (Value.asCallbackData 16))
@@ -1113,11 +1156,12 @@ def Term.eval (input : Inputs) (locals : Nat → Eval Value)
         ((arguments.eval input locals recursiveCall (1 :: path)).bind Value.asTuple).bind fun arguments =>
           (Eval.mapM (Value.asCallbackData 16) arguments).bind fun args => callee.invoke (2 :: path) args
   | .assertionsEnabled => .ok (.bool input.assertionsEnabled)
-  | .allowRaises ordinary grouped body =>
+  | .allowRaises ordinary grouped variables body =>
       Eval.attempt Except.ok
-        (fun caught => if caught.allowed ordinary grouped then .ok .unit else .error (.raised caught))
+        (fun caught => if caught.allowed ordinary grouped variables then .ok .unit else .error (.raised caught))
         (body.eval input locals recursiveCall (0 :: path))
-  | .allowDivergence body => (body.eval input locals recursiveCall (0 :: path)).permitDivergence
+  | .allowDivergence concrete variables body =>
+    (body.eval input locals recursiveCall (0 :: path)).permitDivergence concrete variables
   | .diverge => .error .diverged
   | .loopLimit => .error .loopLimit
   | .fallthrough => .error .fallthrough
@@ -1145,18 +1189,27 @@ private def decodeRelation : String → Except String Relation
   | "is_not" => pure .differentNone
   | _ => throw "Unsupported comparison"
 
-private abbrev Records := List (String × Kind)
+private structure AnnotationBindings where
+  records : List (String × Kind) := []
+  typingModules : List String := []
+  typingNames : List (String × String) := []
 
 private abbrev Symbols := List (String × (Kind × Term))
 
 private def expect (expected : Kind) (value : Kind × Term) : Except String Term := do
-  if value.1 == expected || value.1 == .never then return value.2
+  if value.1 == .never then return .sequence value.2 .unmodeled
+  if value.1 == expected then return value.2
+  if let .variadic element := expected then
+    if let .tuple members := value.1 then
+      if members.all (· == element) then return value.2
   if let .optional element := expected then
     if value.1 == element || value.1 == .unit then return value.2
   if let .optional element := value.1 then
     if element == expected then return .unwrap value.2
-  if let .effectCallable parameters returns := expected then
+  if let .effectCallable parameters returns _ := expected then
     if value.1 == .pureCallable parameters returns then return value.2
+    if let .effectCallable actualParameters actualReturns _ := value.1 then
+      if actualParameters == parameters && actualReturns == returns then return value.2
   if let .result success failure := expected then
     if let .resultVariant isOk payload := value.1 then
       if payload == (if isOk then success else failure) then return value.2
@@ -1189,6 +1242,7 @@ private def optionalKind : Kind → Kind
 
 private def binaryTerm (operator : Arithmetic) (left right : Kind × Term) :
     Except String (Kind × Term) := do
+  if right.1 == .never then return (.never, .sequence left.2 (.sequence right.2 .unmodeled))
   if let .sequence kind := left.1.underlying then
     let .add := operator | throw "Expected sequence concatenation"
     return (.sequence kind, .concatenate (← expect (.sequence kind) left) (← expect (.sequence kind) right))
@@ -1232,7 +1286,15 @@ private def octets : List Char → Except String (List Nat)
       return value :: (← octets rest)
   | [_] => throw "Incomplete byte in bytes literal"
 
-private def annotation (records : Records) (fuel : Nat) (json : Json) : Except String Kind := do
+private def AnnotationBindings.typingName (bindings : AnnotationBindings) (json : Json) : Option String := do
+  if let .ok name := loadedName json then return ← bindings.typingNames.lookup name
+  guard ((kindOf json).toOption == some "attribute" &&
+    (json.getObjValAs? String "context").toOption == some "load")
+  let moduleName ← ((json.getObjVal? "value").bind loadedName).toOption
+  guard (bindings.typingModules.contains moduleName)
+  (json.getObjValAs? String "name").toOption
+
+private def annotation (records : AnnotationBindings) (fuel : Nat) (json : Json) : Except String Kind := do
   let fuel + 1 := fuel | throw "AST annotation is too deep"
   match ← kindOf json with
   | "name" =>
@@ -1242,7 +1304,7 @@ private def annotation (records : Records) (fuel : Nat) (json : Json) : Except S
     | "str" => pure (.sequence .text)
     | "bytes" => pure (.sequence .bytes)
     | name =>
-      let some kind := records.lookup name | throw "Unsupported type annotation"
+      let some kind := records.records.lookup name | throw "Unsupported type annotation"
       return kind
   | "constant" =>
     unless (← kindOf (← json.getObjVal? "value")) == "none" do
@@ -1263,6 +1325,9 @@ private def annotation (records : Records) (fuel : Nat) (json : Json) : Except S
     let elements ←
       if (← kindOf slice) == "tuple" then slice.getObjValAs? (List Json) "elements"
       else pure [slice]
+    if records.typingName typeName == some "Optional" then
+      let [element] := elements | throw "Expected one optional type argument"
+      return optionalKind (← annotation records fuel element)
     if (loadedName typeName).toOption == some "frozenset" then
       let [element] := elements | throw "Expected one frozenset element type"
       let kind ← annotation records fuel element
@@ -1270,12 +1335,12 @@ private def annotation (records : Records) (fuel : Nat) (json : Json) : Except S
       return .frozenSet kind
     let name := (efctAttribute typeName).toOption
     if name == some "PureCallable" || name == some "EffectCallable" then
-      let (parameters, result, effectful) ← match elements with
+      let (parameters, result, effectName) ← match elements with
         | [parameters, result] =>
-          if name == some "PureCallable" then pure (parameters, result, false)
+          if name == some "PureCallable" then pure (parameters, result, none)
           else throw "Expected an effect variable"
         | [parameters, result, effectName] =>
-          if name == some "EffectCallable" && (loadedName effectName).isOk then pure (parameters, result, true)
+          if name == some "EffectCallable" then pure (parameters, result, some (← loadedName effectName))
           else throw "Unsupported callable effect annotation"
         | _ => throw "Expected callable argument and return types"
       unless (← kindOf parameters) == "list" do throw "Expected callable argument types"
@@ -1283,7 +1348,9 @@ private def annotation (records : Records) (fuel : Nat) (json : Json) : Except S
       let types ← (← parameters.getObjValAs? (List Json) "elements").mapM (annotation records fuel)
       unless types.length <= 16 && types.all (Kind.isCallbackData 16) && returns.isCallbackData 16 do
         throw "Expected an immutable data callback signature"
-      return if effectful then .effectCallable types returns else .pureCallable types returns
+      return match effectName with
+        | some effectVariable => .effectCallable types returns effectVariable
+        | none => .pureCallable types returns
     if name == some "Result" || name == some "FrozenMap" then
       let [left, right] := elements | throw "Expected two type arguments"
       let first ← annotation records fuel left
@@ -1303,7 +1370,7 @@ private def annotation (records : Records) (fuel : Nat) (json : Json) : Except S
     return .tuple (← elements.mapM (annotation records fuel))
   | _ => throw "Unsupported type annotation"
 
-private def parameters (records : Records) (function : Json) : Except String (List (String × Kind)) := do
+private def parameters (records : AnnotationBindings) (function : Json) : Except String (List (String × Kind)) := do
   let arguments ← function.getObjVal? "parameters"
   unless (← arguments.getObjVal? "variable") == .null
       && (← arguments.getObjVal? "keyword_variadic") == .null
@@ -1403,7 +1470,7 @@ private def slotSymbols (formals : List (String × Kind)) (firstSlot : Nat) : Sy
 private def tupleTerms (terms : List Term) : Term :=
   terms.foldr Term.tupleCons .emptyTuple
 
-private def symbolicValue (fuel : Nat) (kind : Kind) : StateM Nat Term := do
+private def symbolicValue (fuel : Nat) (kind : Kind) (variables : List String := []) : StateM Nat Term := do
   let fuel + 1 := fuel | return .fallthrough
   match kind with
   | .int | .bool => do
@@ -1416,7 +1483,7 @@ private def symbolicValue (fuel : Nat) (kind : Kind) : StateM Nat Term := do
   | .optional element => do
     let index ← get
     modify (· + 1)
-    return .branch (.compare .equal (.parameter index) (.integer 0)) .unit (← symbolicValue fuel element)
+    return .branch (.compare .equal (.parameter index) (.integer 0)) .unit (← symbolicValue fuel element variables)
   | .sequence kind => do
     let index ← get
     modify (· + 1)
@@ -1429,8 +1496,8 @@ private def symbolicValue (fuel : Nat) (kind : Kind) : StateM Nat Term := do
     let index ← get
     modify (· + 1)
     return .branch (.compare .equal (.parameter index) (.integer 0))
-      (.result true (← symbolicValue fuel success)) (.result false (← symbolicValue fuel failure))
-  | .resultVariant success payload => return .result success (← symbolicValue fuel payload)
+      (.result true (← symbolicValue fuel success variables)) (.result false (← symbolicValue fuel failure variables))
+  | .resultVariant success payload => return .result success (← symbolicValue fuel payload variables)
   | .map _ item => do
     let index ← get
     modify (· + 1)
@@ -1443,12 +1510,14 @@ private def symbolicValue (fuel : Nat) (kind : Kind) : StateM Nat Term := do
     let index ← get
     modify (· + 1)
     return .callableParameter index ((symbolicValue fuel returns).run' 0)
-  | .never | .exception | .range | .localList _ _ | .effectCallable _ _ => pure .fallthrough
+  | .effectCallable _ returns effectName =>
+    return .effectCallableParameter effectName (variables.contains effectName) ((symbolicValue fuel returns).run' 0)
+  | .never | .exception | .range | .localList _ _ => pure .fallthrough
   | .tuple members => do
-    let terms ← members.mapM (symbolicValue fuel)
+    let terms ← members.mapM fun member => symbolicValue fuel member variables
     return tupleTerms terms
   | .record _ _ fields => do
-    let terms ← fields.mapM (fun (_, kind) => symbolicValue fuel kind)
+    let terms ← fields.mapM (fun (_, kind) => symbolicValue fuel kind variables)
     return tupleTerms terms
 
 private def moduleItems (source : String) : Except String (List Json) := do
@@ -1600,10 +1669,23 @@ private def globalBinding (items : List Json) (sources : ModuleSources) (name : 
   | _ => throw "Ambiguous global binding"
 
 private def recordKinds (moduleName : String) (items : List Json) (sources : ModuleSources) :
-    Except String Records := do
-  let mut records := []
+    Except String AnnotationBindings := do
+  let mut records : AnnotationBindings := {}
   let mut preceding := []
   for item in items do
+    let itemKind ← kindOf item
+    if itemKind == "import" || (itemKind == "import_from" &&
+        (item.getObjValAs? String "module").toOption == some "typing") then
+      for imported in ← item.getObjValAs? (List Json) "names" do
+        let original ← imported.getObjValAs? String "name"
+        if itemKind == "import" && original != "typing" then continue
+        let name := (← imported.getObjValAs? (Option String) "alias").getD original
+        match (globalBinding items sources name).toOption.bind id with
+        | some (.importedModule "typing") =>
+          records := { records with typingModules := name :: records.typingModules }
+        | some (.importedName "typing" symbol) =>
+          records := { records with typingNames := (name, symbol) :: records.typingNames }
+        | _ => pure ()
     if (kindOf item).toOption == some "class" &&
         (item.getObjValAs? (List Json) "bases").toOption == some [] then
       let fields ← recordFields item
@@ -1624,13 +1706,13 @@ private def recordKinds (moduleName : String) (items : List Json) (sources : Mod
           throw "Expected the Efct pure decorator"
       | _ => throw "Unsupported record decorator"
       let name ← item.getObjValAs? String "name"
-      unless (records.lookup name).isNone do throw "Duplicate record declaration"
+      unless (records.records.lookup name).isNone do throw "Duplicate record declaration"
       let fields ← fields.mapM fun field => do
         return (← field.getObjValAs? String "name",
           ← annotation records 8 (← field.getObjVal? "annotation"))
       let names := fields.map Prod.fst
       unless names.eraseDups == names do throw "Duplicate record field"
-      records := (name, .record moduleName name fields) :: records
+      records := { records with records := (name, .record moduleName name fields) :: records.records }
     preceding := item :: preceding
   return records
 
@@ -1638,7 +1720,7 @@ private structure Context where
   moduleName : String
   items : List Json
   sources : ModuleSources
-  records : Records
+  records : AnnotationBindings
   symbols : Symbols
   localNames : List String
   nextSlot : Nat
@@ -2028,10 +2110,14 @@ private def exceptionSelectors (context : Context) (handler : Json) :
   else
     return [← exceptionClass 8 context selector]
 
-private def suppressionSelectors (context : Context) (item : Json) :
-    Except String (List ExceptionKind) := do
-  unless (← kindOf item) == "unbound" && !(context.sources.project.getObjVal? "contextlib").isOk do
-    throw "Expected an unbound standard context manager"
+private def suppressionArguments (context : Context) (item : Json) :
+    Except String (List Json × Option String) := do
+  unless !(context.sources.project.getObjVal? "contextlib").isOk do
+    throw "Expected the standard context manager"
+  let target ← match ← kindOf item with
+    | "unbound" => pure none
+    | "bound" => some <$> storedName (← item.getObjVal? "target")
+    | _ => throw "Unsupported context manager target"
   let expression ← item.getObjVal? "context"
   unless (← kindOf expression) == "call" &&
       (← expression.getObjValAs? (List Json) "keywords").isEmpty do
@@ -2040,7 +2126,8 @@ private def suppressionSelectors (context : Context) (item : Json) :
   unless moduleName == some "contextlib" && name == "suppress" do
     throw "Unsupported context manager"
   let arguments ← expression.getObjValAs? (List Json) "arguments"
-  arguments.mapM (exceptionClass 8 context)
+  unless !arguments.isEmpty do throw "Expected an exception selector"
+  return (arguments, target)
 
 private def resultPattern (case : Json) : Except String (Bool × Option String) := do
   unless (← case.getObjVal? "guard") == .null do throw "Guarded Result patterns are unsupported"
@@ -2101,6 +2188,11 @@ private def localNames (fuel : Nat) (statements : List Json) : Except String (Li
     | "return" | "expression" | "assert" | "pass" | "break" | "continue" | "raise" => return []
     | _ => throw "Unsupported binding scope"
   return names.flatten
+
+private def eagerFailure : List (Kind × Term) → Option Term
+  | [] => none
+  | (.never, term) :: _ => some (.sequence term .unmodeled)
+  | (_, term) :: rest => (eagerFailure rest).map (Term.sequence term)
 
 private def compareChain (left : Term) (slot : Nat) : List (Relation × Term) → Term
   | [] => .boolean true
@@ -2271,7 +2363,8 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let elements ← json.getObjValAs? (List Json) "elements"
     unless elements.length <= 16 do
       throw "Tuple is too large"
-    let values ← elements.mapM (decodeTerm context fuel)
+    let values ← decodeOperands context fuel elements
+    if let some failure := eagerFailure values then return (.never, failure)
     return (.tuple (values.map Prod.fst), (values.map Prod.snd).foldr Term.tupleCons .emptyTuple)
   | "attribute" =>
     if let .ok (some moduleName, name, binding) := resolveTarget context json then
@@ -2319,9 +2412,17 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     unless operators.length == operands.length && !operators.isEmpty && operators.length <= 16 do
       throw "Unsupported comparison chain"
     let left ← child "left"
-    let rights ← operands.mapM (decodeTerm context fuel)
-    let steps ← (operators.zip ((left :: rights).zip rights)).mapM fun (operator, lhs, rhs) => do
+    if left.1 == .never then return left
+    let rights ← decodeOperands context fuel operands
+    let mut steps := []
+    let mut lhs := left
+    for (operator, rhs) in operators.zip rights do
       let relation ← decodeRelation operator
+      if rhs.1 == .never then
+        let failed := Term.sequence rhs.2 .unmodeled
+        if steps.isEmpty then return (.never, .sequence left.2 failed)
+        steps := (relation, failed) :: steps
+        break
       let kind := lhs.1.underlying
       match relation with
       | .sameNone | .differentNone =>
@@ -2333,9 +2434,10 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       | _ =>
         unless kind == rhs.1.underlying && [Kind.int, .sequence .text, .sequence .bytes].contains kind do
           throw "Unsupported ordering operand type"
-      return (relation, rhs.2)
+      steps := (relation, rhs.2) :: steps
+      lhs := rhs
     let slot := context.nextSlot
-    return (.bool, .bind slot left.2 (compareChain (.slot slot) (slot + 1) steps))
+    return (.bool, .bind slot left.2 (compareChain (.slot slot) (slot + 1) steps.reverse))
   | "boolean" =>
     let operator ← json.getObjValAs? String "operator"
     unless operator == "and" || operator == "or" do
@@ -2361,11 +2463,15 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let args ← json.getObjValAs? (List Json) "arguments"
     unless args.length <= 16 do
       throw "Too many call arguments"
-    let values ← args.mapM (decodeTerm context fuel)
+    if let .ok exception := exceptionClass 8 context callee then
+      return (.exception, ← constructException context fuel exception args)
+    let values ← decodeOperands context fuel args
+    let failedArgument := eagerFailure values
     if let some name := (loadedName callee).toOption then
       if let some (kind, callback) := context.symbols.lookup name then
         match kind with
-        | .pureCallable parameters returns | .effectCallable parameters returns =>
+        | .pureCallable parameters returns | .effectCallable parameters returns _ =>
+          if let some failure := failedArgument then return (.never, .sequence callback failure)
           unless parameters.length == values.length do throw "Expected every callback argument"
           let arguments ← (parameters.zip values).mapM fun (expected, value) => expect expected value
           return (returns, .invoke callback (tupleTerms arguments))
@@ -2377,6 +2483,11 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
         if let .ok (.sequence .text, receiver) := decodeTerm context fuel receiver then
           return (.sequence .text, .textMethod (if method == "strip" then .strip else .lower) receiver)
     let (importModule, name, binding) ← resolveTarget context callee
+    if let some failure := failedArgument then
+      match binding with
+      | .function _ | .class _ | .registered | .builtinLen | .builtinSum | .builtinStr
+      | .builtinPrint | .builtinOpen | .builtinFrozenSet | .builtinRange => return (.never, failure)
+      | _ => pure ()
     if let .builtinPrint := binding then
       return (.unit, .externalCall (context.allowedExternal.contains "console") false [.os, .value] []
         false (tupleTerms (values.map Prod.snd)) .unit)
@@ -2445,11 +2556,13 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
     let records ← if importModule.isNone then pure context.records
       else recordKinds moduleName items context.sources
     if let some (.class _) := definition then
-      let some (.record recordModule name fields) := records.lookup name | throw "Expected a frozen record"
+      let some (.record recordModule name fields) := records.records.lookup name | throw "Expected a frozen record"
+      if let some failure := failedArgument then return (.never, failure)
       unless values.length == fields.length do throw "Expected every record field explicitly"
       let arguments ← (values.zip fields).mapM fun (value, (_, kind)) => expect kind value
       return (.record recordModule name fields, tupleTerms arguments)
     let some (.function function) := definition | throw "Expected a unique project function"
+    if let some failure := failedArgument then return (.never, failure)
     let key := (moduleName, name)
     let formals ← parameters records function
     unless values.length == formals.length do
@@ -2475,6 +2588,13 @@ private partial def decodeTerm (context : Context) (fuel : Nat) (json : Json) :
       Term.bind (firstSlot + index) arg body) body
     return (kind, program)
   | _ => throw "Unsupported AST expression"
+
+private partial def decodeOperands (context : Context) (fuel : Nat) : List Json → Except String (List (Kind × Term))
+  | [] => pure []
+  | first :: rest => do
+    let value ← decodeTerm context fuel first
+    if value.1 == .never then return [value]
+    return value :: (← decodeOperands context fuel rest)
 
 private partial def decodeConstant (scope : Context) (fuel : Nat) (definition : Json) :
     Except String (Kind × Term) := do
@@ -2511,7 +2631,7 @@ private partial def decodeMutual (entry : RecursionMember) (firstSlot : Nat)
     (tupleTerms (.integer (Int.ofNat initial) :: arguments)) dispatch)
 
 private partial def decodeCallee (context : Context) (key : String × String)
-    (items : List Json) (records : Records) (function : Json) (formals : List (String × Kind))
+    (items : List Json) (records : AnnotationBindings) (function : Json) (formals : List (String × Kind))
     (firstSlot : Nat) (kind : Kind) (fuel : Nat) :
     Except String (Term × Option (Nat × Bool)) := do
   let (moduleName, name) := key
@@ -2532,49 +2652,34 @@ private partial def decodeCallee (context : Context) (key : String × String)
   }
   return (← decodeBlock callee kind fuel body (functionExit kind), ranking)
 
+private partial def constructException (context : Context) (fuel : Nat)
+    (exception : ExceptionKind) (arguments : List Json) : Except String Term := do
+  if let .group _ := exception then
+    let [message, members] := arguments | throw "Expected an exception group message and members"
+    let message ← expect (.sequence .text) (← decodeTerm context fuel message)
+    unless ["list", "tuple"].contains (← kindOf members) do
+      throw "Expected explicit exception group members"
+    let entries ← members.getObjValAs? (List Json) "elements"
+    unless !entries.isEmpty && entries.length <= 16 do
+      throw "Expected a nonempty exception group"
+    let values ← entries.mapM fun entry => do expect .exception (← decodeTerm context fuel entry)
+    return .sequence message (.exceptionGroup (tupleTerms values))
+  match arguments with
+  | [] => return .exception (.withMessage exception [] false)
+  | [message] =>
+    let message ← expect (.sequence .text) (← decodeTerm context fuel message)
+    return .describedException exception message
+  | _ => throw "Unsupported exception arguments"
+
 private partial def raisedValue (context : Context) (expression : Json) : Except String Term := do
   if expression == .null then
-    let some slot := context.currentException | throw "No known active exception"
-    return .slot slot
-  match ← kindOf expression with
-  | "name" =>
-    let name ← loadedName expression
-    if let some (.exception, value) := context.symbols.lookup name then
-      return value
-    let exception ← exceptionClass 8 context expression
-    if let .group _ := exception then throw "Expected a constructed exception group"
-    return .exception (.withMessage exception [] false)
-  | "call" =>
-    unless (← expression.getObjValAs? (List Json) "keywords").isEmpty do
-      throw "Exception keywords are unsupported"
-    let exception ← exceptionClass 8 context (← expression.getObjVal? "callee")
-    let arguments ← expression.getObjValAs? (List Json) "arguments"
-    if let .group _ := exception then
-      let [message, members] := arguments | throw "Expected an exception group message and members"
-      let message ← expect (.sequence .text) (← decodeTerm context 32 message)
-      unless ["list", "tuple"].contains (← kindOf members) do
-        throw "Expected explicit exception group members"
-      let entries ← members.getObjValAs? (List Json) "elements"
-      unless !entries.isEmpty && entries.length <= 16 do
-        throw "Expected a nonempty exception group"
-      let values ← entries.mapM fun entry => do
-        if (← kindOf entry) == "name" then
-          let some (.exception, value) := context.symbols.lookup (← loadedName entry)
-            | throw "Exception group members must be exception instances"
-          return value
-        raisedValue context entry
-      return .sequence message (.exceptionGroup (tupleTerms values))
-    match arguments with
-    | [] => return .exception (.withMessage exception [] false)
-    | [message] =>
-      let message ← expect (.sequence .text) (← decodeTerm context 32 message)
-      return .describedException exception message
-    | _ => throw "Unsupported exception arguments"
-  | "attribute" =>
-    let caught ← exceptionClass 8 context expression
-    if let .group _ := caught then throw "Expected a constructed exception group"
-    return .exception (.withMessage caught [] false)
-  | _ => throw "Unsupported raised expression"
+    if let some slot := context.currentException then return .slot slot
+    -- A Python caller may already be handling an exception, even when this
+    -- body has no locally known active exception.
+    return .ambientException
+  if let .ok exception := exceptionClass 8 context expression then
+    return ← constructException context 32 exception []
+  expect .exception (← decodeTerm context 32 expression)
 
 private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
     (statements : List Json) (flow : Flow) : Except String Term := do
@@ -2747,14 +2852,8 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
     flow.bindAction context fuel scrutinee branch
   | "with" =>
     let managers ← statement.getObjValAs? (List Json) "items"
-    let selectors ← managers.mapM (suppressionSelectors context)
     let body ← statement.getObjValAs? (List Json) "body"
-    let suppress := fun state fuel slot => do
-      let residualSlot := state.nextSlot
-      let state := { state with nextSlot := residualSlot + 1 }
-      return Term.suppress slot residualSlot selectors.flatten (← next state fuel)
-        (← flow.propagate state fuel residualSlot)
-    decodeBlock context kind fuel body { flow with next, onRaise := some suppress }
+    decodeWith context kind fuel managers body { flow with next }
   | "try" | "try_star" =>
     let body ← statement.getObjValAs? (List Json) "body"
     let handlers ← statement.getObjValAs? (List Json) "handlers"
@@ -2787,9 +2886,9 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
     let cause ← statement.getObjVal? "cause"
     let action ← if cause == .null then pure (Term.raiseException value)
       else do
-        let cause ← if (kindOf cause).toOption == some "constant" then
-          expect .unit (← decodeTerm context 32 cause)
-        else raisedValue context cause
+        let cause := match decodeTerm context 32 cause with
+          | .ok (.unit, term) | .ok (.never, term) | .ok (.optional .exception, term) => term
+          | _ => (raisedValue context cause).toOption.getD .unmodeled
         -- The cause expression is evaluated after the exception expression.
         -- Its value does not change the class matched by a handler.
         let slot := context.nextSlot
@@ -2829,6 +2928,31 @@ private partial def decodeBlock (context : Context) (kind : Kind) (fuel : Nat)
     flow.bindAction context fuel first (← next { context with nextSlot := context.nextSlot + 1 } fuel)
   | "pass" => next context fuel
   | _ => throw "Unsupported AST statement"
+
+private partial def decodeWith (context : Context) (kind : Kind) (fuel : Nat)
+    (managers body : List Json) (flow : Flow) : Except String Term := do
+  let manager :: remaining := managers | return ← decodeBlock context kind fuel body flow
+  let fuel + 1 := fuel | throw "Too many context managers"
+  let (arguments, target) ← suppressionArguments context manager
+  let mut selectors := []
+  for argument in arguments do
+    if let .ok selector := exceptionClass 8 context argument then
+      selectors := selector :: selectors
+    else
+      -- Earlier managers are active during this argument evaluation. This
+      -- manager does not protect its own arguments or bind its target yet.
+      let operand ← expect .never (← decodeTerm context 32 argument)
+      return ← flow.bindAction context fuel operand .unmodeled
+  let suppress := fun state fuel slot => do
+    let residualSlot := state.nextSlot
+    let state := { state with nextSlot := residualSlot + 1 }
+    return Term.suppress slot residualSlot selectors.reverse (← flow.next state fuel)
+      (← flow.propagate state fuel residualSlot)
+  let managed := { flow with onRaise := some suppress }
+  if let some target := target then
+    let program ← decodeWith (context.bindLocal target .unit) kind fuel remaining body managed
+    return .bind context.nextSlot .unit program
+  decodeWith context kind fuel remaining body managed
 
 private partial def decodeFor (context : Context) (kind : Kind) (fuel : Nat)
     (body : List Json) (iterator : Nat) (target : String) (remaining : List (Kind × Nat))
@@ -3006,7 +3130,7 @@ end
 
 private def decodeProgram (payload : String) : Except String Term := do
   let request ← Json.parse payload
-  unless (← request.getObjValAs? Nat "version") == 16 do
+  unless (← request.getObjValAs? Nat "version") == 17 do
     throw "Unknown AST proof protocol"
   let span ← request.getObjVal? "function_span"
   let moduleName ← request.getObjValAs? String "module"
@@ -3020,6 +3144,7 @@ private def decodeProgram (payload : String) : Except String Term := do
     registeredSymbols := ← request.getObjValAs? (List String) "registered_symbols"
   }
   let records ← recordKinds moduleName items sources
+  let effectVariables ← request.getObjValAs? (List String) "allowed_effect_variables"
   let context : Context := {
     moduleName
     items
@@ -3041,6 +3166,7 @@ private def decodeProgram (payload : String) : Except String Term := do
     builtinExceptions := ← request.getObjValAs? Bool "builtin_exceptions"
   }
   let program ← if ← request.getObjValAs? Bool "module_initializer" then do
+    unless effectVariables.isEmpty do throw "A module initializer has no effect variables"
     unless items.any (fun item => moduleContractSpan item == some span) do
       throw "Expected the source module contract"
     decodeInitializer context items [moduleName] 16
@@ -3048,10 +3174,15 @@ private def decodeProgram (payload : String) : Except String Term := do
     let functions := items.filter fun item =>
       (kindOf item).toOption == some "function" && (item.getObjVal? "span").toOption == some span
     let [function] := functions | throw "Expected a unique source function"
+    let typeParameters ← function.getObjValAs? (List Json) "type_parameters"
+    unless effectVariables.all (fun name => typeParameters.any (fun parameter =>
+        (kindOf parameter).toOption == some "type_variable" &&
+        (parameter.getObjValAs? String "name").toOption == some name)) do
+      throw "Expected effect variables declared by this function"
     let formals ← parameters records function
     let name ← function.getObjValAs? String "name"
     let build : StateM Nat Symbols := formals.mapM fun (parameter, kind) => do
-      return (parameter, (kind, ← symbolicValue 40 kind))
+      return (parameter, (kind, ← symbolicValue 40 kind effectVariables))
     let (symbols, _) := build.run 0
     let body ← function.getObjValAs? (List Json) "body"
     let names ← localNames 32 body
@@ -3077,10 +3208,11 @@ private def decodeProgram (payload : String) : Except String Term := do
       | none => pure body
   let ordinary ← request.getObjValAs? (List String) "allowed_raises"
   let groups ← request.getObjValAs? (List String) "allowed_group_leaves"
-  let program ← if ordinary.isEmpty && groups.isEmpty then pure program else
+  let program ← if ordinary.isEmpty && groups.isEmpty && effectVariables.isEmpty then pure program else
     pure (.allowRaises (← ordinary.mapM (contractException context))
-      (← groups.mapM (contractException context)) program)
-  if ← request.getObjValAs? Bool "allow_divergence" then return .allowDivergence program
+      (← groups.mapM (contractException context)) effectVariables program)
+  let allowDivergence ← request.getObjValAs? Bool "allow_divergence"
+  if allowDivergence || !effectVariables.isEmpty then return .allowDivergence allowDivergence effectVariables program
   return program
 
 private def programExpr (payload : String) : MetaM Expr :=

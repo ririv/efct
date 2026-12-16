@@ -88,21 +88,21 @@ impl<'a> Verifier<'a> {
         let mut ordinary = Vec::new();
         let mut group_leaves = Vec::new();
         let mut external = Vec::new();
+        let mut effect_variables = Vec::new();
         for term in bound.iter() {
-            if let EffectTerm::Concrete(Effect::External(effect)) = term {
-                external.push(effect.as_str());
-                continue;
-            }
-            let (allowed, exception) = match term {
+            match term {
+                EffectTerm::Concrete(Effect::External(effect)) => external.push(effect.as_str()),
                 EffectTerm::Concrete(Effect::Partial(PartialBehavior::Raise(exception))) => {
-                    (&mut ordinary, exception)
+                    ordinary.push(exception.as_str());
                 }
                 EffectTerm::Concrete(Effect::Partial(PartialBehavior::RaiseGroup(exception))) => {
-                    (&mut group_leaves, exception)
+                    group_leaves.push(exception.as_str());
                 }
-                _ => continue,
-            };
-            allowed.push(exception.as_str());
+                EffectTerm::Variable(variable) if variable.scope == function.name => {
+                    effect_variables.push(variable.name.as_str());
+                }
+                _ => {}
+            }
         }
         let module = function
             .name
@@ -123,6 +123,7 @@ impl<'a> Verifier<'a> {
             builtin_str: !self.externals.contains_key("str"),
             builtin_print: !self.externals.contains_key("print"),
             allowed_external: &external,
+            allowed_effect_variables: &effect_variables,
             allow_divergence: bound.contains_divergence(),
             builtin_frozen_set: !self.externals.contains_key("frozenset"),
             builtin_range: !self.externals.contains_key("range"),

@@ -117,8 +117,14 @@ fn analyze(
         }
     };
     let mut modules = BTreeMap::new();
+    let mut source_asts = BTreeMap::new();
     for (name, prepared) in prepared_modules {
         let filename = prepared.filename().to_owned();
+        if !is_system_import(&name)
+            && let Some(ast) = prepared.source_ast.clone()
+        {
+            source_asts.insert(name.clone(), ast);
+        }
         match prepared.into_result() {
             Ok(module) => {
                 if modules.insert(name.clone(), module).is_some() {
@@ -171,29 +177,22 @@ fn analyze(
             function.source_ast = None;
         }
     }
-    // Capture original AST envelopes, before project name resolution rewrites HIR.
-    let source_modules = crate::EXPERIMENTAL_LEAN_BIN.map(|_| {
-        modules
-            .iter()
-            .filter(|(name, _)| !is_system_import(name))
-            .filter_map(|(name, module)| {
-                let ast = module
-                    .functions
-                    .iter()
-                    .find_map(|function| function.source_ast.as_deref())?;
-                Some((name.as_str(), ast))
-            })
-            .collect::<BTreeMap<_, _>>()
-    });
-    let source_modules = source_modules.as_ref().filter(|sources| {
-        sources.values().map(|ast| ast.len()).sum::<usize>() <= crate::MAX_LEAN_AST_BYTES
-    });
+    // Definitions such as exception classes and constants can come from a
+    // module with no functions of its own.
+    let source_modules = (source_asts.values().map(|ast| ast.len()).sum::<usize>()
+        <= crate::MAX_LEAN_AST_BYTES)
+        .then(|| {
+            source_asts
+                .iter()
+                .map(|(name, ast)| (name.as_str(), ast.as_ref()))
+                .collect::<BTreeMap<_, _>>()
+        });
     let project_modules: Vec<_> = modules.keys().map(String::as_str).collect();
     let mut analyzed = analyzer::analyze_with_externals(
         &flattened,
         external_definitions,
         policy,
-        source_modules,
+        source_modules.as_ref(),
         &project_modules,
     );
     for diagnostic in &mut analyzed {

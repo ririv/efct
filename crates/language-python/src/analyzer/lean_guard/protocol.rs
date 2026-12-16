@@ -12,7 +12,7 @@ use crate::external::{ExternalDefinition, TrustLevel};
 use crate::types::Type;
 
 const REPLY_VERSION: u8 = 1;
-pub(super) const AST_VERSION: u8 = 16;
+pub(super) const AST_VERSION: u8 = 17;
 const LEAN_REVISION: &str = "68218e876d2a38b1985b8590fff244a83c321783";
 
 #[derive(Serialize)]
@@ -28,6 +28,7 @@ pub(super) struct AstObligation<'a> {
     pub builtin_str: bool,
     pub builtin_print: bool,
     pub allowed_external: &'a [&'a str],
+    pub allowed_effect_variables: &'a [&'a str],
     pub allow_divergence: bool,
     pub builtin_frozen_set: bool,
     pub builtin_range: bool,
