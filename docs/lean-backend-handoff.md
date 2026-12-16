@@ -1,8 +1,9 @@
 # Lean backend development handoff
 
-> Historical handoff for the original prototype. For the implementation and
-> current test instructions through M2, see [Experimental Lean backend for
-> Python](experimental-lean-backend.md).
+> Historical handoff for the original prototype. The current Python Lean
+> checker takes the CPython AST and checks entire bodies. See [Experimental
+> Lean backend for Python](experimental-lean-backend.md) for the current
+> implementation and test instructions.
 
 > Status: experimental / uncompiled at handoff. This is a work order for the
 > next developer or coding agent with a real Rust, CPython and Lean environment.

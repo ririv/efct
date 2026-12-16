@@ -230,12 +230,7 @@ impl FunctionAnalyzer<'_> {
                 operator,
                 values,
                 span,
-            } => {
-                let assumptions = self.lean.depth();
-                let result = self.boolean_expression(*operator, values, *span);
-                self.lean.restore(assumptions);
-                result
-            }
+            } => self.boolean_expression(*operator, values, *span),
             Expression::Compare {
                 left,
                 operators,
@@ -329,9 +324,8 @@ impl FunctionAnalyzer<'_> {
                     );
                     return None;
                 }
-                let predicate = self.lean.guard(condition);
-                let then_value = self.expression_under(then_value, predicate.as_ref(), true)?;
-                let else_value = self.expression_under(else_value, predicate.as_ref(), false)?;
+                let then_value = self.expression(then_value)?;
+                let else_value = self.expression(else_value)?;
                 let value_type = match (&then_value.value_type, &else_value.value_type) {
                     (Type::Never, Type::Never) => Type::Never,
                     (Type::Never, value_type) | (value_type, Type::Never) => value_type.clone(),
@@ -416,11 +410,6 @@ impl FunctionAnalyzer<'_> {
                                 SubscriptOutcome::AlwaysRaises(SubscriptFailure::TupleIndex)
                             }
                             None => match homogeneous_tuple_element(&value.value_type) {
-                                Some(element)
-                                    if self.lean.tuple_index_in_bounds(slice, elements.len()) =>
-                                {
-                                    SubscriptOutcome::Total(element)
-                                }
                                 Some(element) => SubscriptOutcome::MayRaise {
                                     value_type: element,
                                     failure: SubscriptFailure::TupleIndex,
@@ -530,27 +519,11 @@ impl FunctionAnalyzer<'_> {
                 );
                 return None;
             }
-            // Reaching the next operand fixes the truth of this operand.
-            let predicate = self.lean.guard(value);
-            self.lean
-                .push(predicate.as_ref(), operator == BooleanOperator::And);
         }
         Some(TypedExpression {
             value_type: Type::Bool,
             effects,
         })
-    }
-
-    fn expression_under(
-        &mut self,
-        expression: &Expression,
-        predicate: Option<&super::lean_guard::Predicate>,
-        is_true: bool,
-    ) -> Option<TypedExpression> {
-        let assumptions = self.lean.push(predicate, is_true);
-        let result = self.expression(expression);
-        self.lean.restore(assumptions);
-        result
     }
 
     pub(super) fn binary_type(
@@ -593,8 +566,7 @@ impl FunctionAnalyzer<'_> {
     ) {
         let partiality = match operator {
             BinaryOperator::FloorDivide | BinaryOperator::Modulo
-                if static_integer(right) != Some(StaticInteger::NonZero)
-                    && !self.lean.nonzero(right) =>
+                if static_integer(right) != Some(StaticInteger::NonZero) =>
             {
                 let operation = match operator {
                     BinaryOperator::FloorDivide => "Integer floor division",

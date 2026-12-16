@@ -5,10 +5,10 @@ attribute [efct_ast_simps]
   EfctAst.permitDiverged EfctAst.permitDivergenceOk EfctAst.externalResult EfctAst.Value.invoke
   EfctAst.ExceptionKind.selectorName EfctAst.ExceptionKind.hasForeignGroup EfctAst.externalGroup
   EfctAst.Value.appendItem EfctAst.intLists
-  EfctAst.readLoopState EfctAst.readLoopStep EfctAst.loopLocals EfctAst.argumentLocals
+  EfctAst.readLoopState EfctAst.readLoopStep EfctAst.testLoop EfctAst.loopLocals EfctAst.argumentLocals
   EfctAst.CallbackData.toValue EfctAst.Value.asCallbackData EfctAst.Eval.mapM List.map_cons List.map_nil
   EfctAst.Value.textMethod EfctAst.Value.exceptionString EfctAst.ExceptionKind.keyRepr
-  EfctAst.Value.asInt EfctAst.Value.asBool EfctAst.Value.isNone EfctAst.Value.unwrap
+  EfctAst.Value.asInt EfctAst.Value.asBool EfctAst.Value.asUnits EfctAst.Value.isNone EfctAst.Value.unwrap
   EfctAst.Value.resultIsOk EfctAst.Value.resultPayload EfctAst.Value.asKey EfctAst.Value.freeze
   EfctAst.keysOf EfctAst.sameMembers EfctAst.Value.lookupKey EfctAst.lookupEntry EfctAst.buildMap
   EfctAst.Key.integer.injEq EfctAst.Key.text.injEq EfctAst.Key.bytes.injEq List.reverse_cons
@@ -17,7 +17,7 @@ attribute [efct_ast_simps]
   EfctAst.makeRange EfctAst.Relation.compareValues EfctAst.Relation.ordered EfctAst.compareUnits
   EfctAst.Value.asTuple EfctAst.Value.subscript EfctAst.Value.atOffset EfctAst.Value.atPosition
   EfctAst.signedOffset EfctAst.Value.tupleElement EfctAst.integers EfctAst.recursiveLocals
-  EfctAst.Eval.callBelow EfctAst.recursionMeasure EfctAst.rank List.getElem?_cons_zero
+  EfctAst.Eval.callBelow EfctAst.recursionMeasure EfctAst.recursiveResult EfctAst.rank List.getElem?_cons_zero
   List.getElem?_cons_succ Option.getD_some EfctAst.extend List.length_cons List.length_nil
   List.length_append List.cons_append List.nil_append Int.natCast_add Int.ofNat_zero
   Int.ofNat_eq_natCast Int.toNat_natCast Int.sub_zero Int.zero_sub Int.mul_one Int.zero_add

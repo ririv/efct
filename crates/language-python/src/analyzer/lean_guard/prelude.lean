@@ -43,12 +43,4 @@ elab "efct_squares" : tactic => do
   ) goal
   Tactic.replaceMainGoal [extended]
 
-macro "efct_arithmetic" : tactic =>
-  `(tactic| first
-    | assumption
-    | (intro hypothesis; exact hypothesis)
-    | (constructor <;> omega)
-    | omega
-    | (efct_squares; omega))
-
 end EfctArithmetic

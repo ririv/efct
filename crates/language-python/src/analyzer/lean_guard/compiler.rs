@@ -3,34 +3,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::path::Path;
 
-use super::protocol::{CheckedReply, Request};
-
-#[cfg(unix)]
-const CHECKER: &str = concat!(include_str!("prelude.lean"), include_str!("checker.lean"));
-
-#[cfg(unix)]
-const PROOF: &str = "
-theorem efct_guard : efct_expected := by
-  first
-  | left; intros; efct_arithmetic
-  | right; left; intros; efct_arithmetic
-  | right; right; exact True.intro
-";
-
-#[cfg(unix)]
-pub(super) fn check(bin: &str, request: &Request, remaining: Duration) -> Option<CheckedReply> {
-    let payload = lean_literal(request)?;
-    let source = format!("def efct_expected : Prop := efct_obligation {payload}\n{PROOF}");
-    audit(bin, request, &payload, &source, remaining)
-}
-
-#[cfg(unix)]
-fn lean_literal(request: &Request) -> Option<String> {
-    // The raw literal is the sole interpolation point for request data. Its
-    // delimiter cannot occur in a serialized request accepted here.
-    (request.payload.len() <= 8192 && !request.payload.contains('#'))
-        .then(|| format!("r#\"{}\"#", request.payload))
-}
+use super::protocol::Request;
 
 #[cfg(unix)]
 const AST_CHECKER: &str = concat!(include_str!("prelude.lean"), include_str!("ast.lean"));
@@ -73,12 +46,7 @@ pub(super) struct AstCompiler {
 
 impl AstCompiler {
     #[cfg(unix)]
-    pub(super) fn check(
-        &self,
-        bin: &str,
-        request: &Request,
-        remaining: Duration,
-    ) -> Option<CheckedReply> {
+    pub(super) fn check(&self, bin: &str, request: &Request, remaining: Duration) -> Option<()> {
         if request.payload.len() > 2 * crate::MAX_LEAN_AST_BYTES + 4096 {
             return None;
         }
@@ -87,6 +55,17 @@ impl AstCompiler {
         let proof = format!(
             "def efct_ast_program : EfctAst.Term := efct_decode_ast {payload}\n{AST_PROOF}\nefct_audit_ast {payload} \"{digest}\"\n"
         );
+        self.check_proof(bin, request, &proof, remaining)
+    }
+
+    #[cfg(unix)]
+    fn check_proof(
+        &self,
+        bin: &str,
+        request: &Request,
+        proof: &str,
+        remaining: Duration,
+    ) -> Option<()> {
         #[cfg(efct_precompiled_ast)]
         if let Some(checker) = self.checker.get_or_init(precompiled::Checker::stage) {
             let imports = "import EfctAst\nset_option warningAsError true\nset_option Elab.async false\nset_option maxHeartbeats 100000\n";
@@ -115,12 +94,7 @@ impl AstCompiler {
     }
 
     #[cfg(not(unix))]
-    pub(super) fn check(
-        &self,
-        _bin: &str,
-        _request: &Request,
-        _remaining: Duration,
-    ) -> Option<CheckedReply> {
+    pub(super) fn check(&self, _bin: &str, _request: &Request, _remaining: Duration) -> Option<()> {
         None
     }
 }
@@ -143,32 +117,13 @@ fn ast_literal(payload: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn audit(
-    bin: &str,
-    request: &Request,
-    payload: &str,
-    theorem: &str,
-    remaining: Duration,
-) -> Option<CheckedReply> {
-    let digest = &request.sha256;
-    let source = format!("{CHECKER}\n{theorem}\nefct_audit {payload} \"{digest}\"\n");
-    run(
-        bin,
-        request,
-        &source,
-        remaining.min(Duration::from_secs(5)),
-        None,
-    )
-}
-
-#[cfg(unix)]
 fn run(
     bin: &str,
     request: &Request,
     source: &str,
     remaining: Duration,
     import_path: Option<&Path>,
-) -> Option<CheckedReply> {
+) -> Option<()> {
     use std::process::Command;
 
     let bin = Path::new(bin);
@@ -185,11 +140,6 @@ fn run(
     }
     let reply = unix::exchange(command, source.as_bytes(), remaining)?;
     request.decode_reply(&reply)
-}
-
-#[cfg(not(unix))]
-pub(super) fn check(_bin: &str, _request: &Request, _remaining: Duration) -> Option<CheckedReply> {
-    None
 }
 
 #[cfg(all(unix, efct_precompiled_ast))]
@@ -354,23 +304,60 @@ mod unix {
 mod tests {
     use super::*;
     use crate::analyzer::lean_guard::LEAN_BIN;
-    use crate::analyzer::lean_guard::protocol::{Goal, Obligation, Outcome, Predicate, VERSION};
+    use crate::analyzer::lean_guard::protocol::{AST_VERSION, AstObligation};
     use efct_protocol::SourceSpan;
+    use serde_json::json;
 
-    fn request(goal: Goal) -> Request {
+    fn literal_return_request() -> Request {
         let span = SourceSpan {
             start_line: 1,
             start_utf8_byte: 0,
-            end_line: 1,
-            end_utf8_byte: 1,
+            end_line: 2,
+            end_utf8_byte: 12,
         };
-        Request::new(&Obligation {
-            version: VERSION,
-            source_sha256: &"1".repeat(64),
+        let ast = json!({
+            "protocol_version": 1,
+            "language": {
+                "kind": "python",
+                "implementation": "cpython",
+                "version": [3, 13, 5],
+                "root": {"kind": "module", "items": [{
+                    "kind": "function", "name": "calculate", "span": span,
+                    "parameters": {
+                        "defaults": [], "keyword_defaults": [], "keyword_only": [],
+                        "keyword_variadic": null, "positional": [], "positional_only": [],
+                        "variable": null
+                    },
+                    "returns": {"kind": "name", "context": "load", "identifier": "int"},
+                    "body": [{"kind": "return", "value": {
+                        "kind": "constant", "value": {"kind": "int", "value": "1"}
+                    }}],
+                    "type_parameters": [], "decorators": [], "type_comment": null
+                }]}
+            }
+        })
+        .to_string();
+        Request::new(&AstObligation {
+            version: AST_VERSION,
             function_span: span,
-            symbols: &[],
-            assumptions: &[],
-            target: &Predicate { span, goal },
+            module_initializer: false,
+            module: "__single__",
+            ast: Some(&ast),
+            project_sources: None,
+            builtin_len: true,
+            builtin_sum: true,
+            builtin_str: true,
+            builtin_print: true,
+            builtin_frozen_set: true,
+            builtin_range: true,
+            builtin_exceptions: true,
+            allowed_external: &[],
+            allow_divergence: false,
+            allowed_raises: &[],
+            allowed_group_leaves: &[],
+            registered_symbols: &[],
+            api_operations: &[],
+            registered_operations: &[],
         })
         .unwrap()
     }
@@ -388,50 +375,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_compiler_paths_and_literal_delimiters() {
-        let request = request(Goal::Constant(true));
-        assert!(check("lean", &request, Duration::from_secs(5)).is_none());
-        assert!(check("/dev/null/lean", &request, Duration::from_secs(5)).is_none());
-        assert!(
-            lean_literal(&Request {
-                payload: "\"#".to_owned(),
-                sha256: request.sha256,
-            })
-            .is_none()
-        );
+    fn rejects_invalid_compiler_paths() {
+        let checker = AstCompiler::default();
+        let request = literal_return_request();
+        for path in ["lean", "/dev/null/lean"] {
+            assert!(
+                checker
+                    .check(path, &request, Duration::from_secs(5))
+                    .is_none()
+            );
+        }
     }
 
     #[test]
-    fn real_lean_checks_the_decoded_goal_and_transitive_axioms() {
-        let Some(bin) = LEAN_BIN else {
-            return;
-        };
-        let limit = Duration::from_secs(5);
-        let good = request(Goal::Constant(true));
-        let negative = request(Goal::Constant(false));
-        assert_eq!(
-            check(bin, &good, limit).map(|reply| reply.outcome),
-            Some(Outcome::ProvedTrue)
-        );
-        assert_eq!(
-            check(bin, &negative, limit).map(|reply| reply.outcome),
-            Some(Outcome::ProvedFalse)
-        );
+    fn real_lean_checks_the_decoded_ast_and_transitive_axioms() {
+        let Some(bin) = LEAN_BIN else { return };
+        let checker = AstCompiler::default();
+        let request = literal_return_request();
+        let limit = Duration::from_secs(20);
+        assert!(checker.check(bin, &request, limit).is_some());
 
-        let payload = lean_literal(&negative).unwrap();
-        let wrong_goal = "
-def efct_expected : Prop := True ∨ False ∨ True
-theorem efct_guard : efct_expected := Or.inl True.intro
-";
-        assert!(audit(bin, &negative, &payload, wrong_goal, limit).is_none());
-
-        let forged = format!(
-            "
-def efct_expected : Prop := efct_obligation {payload}
-axiom supplied : False
-theorem efct_guard : efct_expected := Or.inl supplied
-"
+        let payload = ast_literal(&request.payload).unwrap();
+        let digest = &request.sha256;
+        let wrong_goal = "theorem efct_ast_total : True := True.intro";
+        let supplied_axiom = format!(
+            "axiom supplied : EfctAst.Total (efct_decode_ast {payload})\n\
+             theorem efct_ast_total : EfctAst.Total (efct_decode_ast {payload}) := supplied"
         );
-        assert!(audit(bin, &negative, &payload, &forged, limit).is_none());
+        for theorem in [wrong_goal, &supplied_axiom] {
+            let proof = format!("{theorem}\nefct_audit_ast {payload} \"{digest}\"\n");
+            assert!(checker.check_proof(bin, &request, &proof, limit).is_none());
+        }
     }
 }

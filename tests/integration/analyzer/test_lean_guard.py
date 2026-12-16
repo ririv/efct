@@ -244,6 +244,23 @@ def test_lean_does_not_discard_reachable_or_unmodeled_behavior(body: str, diagno
     assert any(diagnostic in str(item["message"]) for item in diagnostics(fixture(body)))
 
 
+@pytest.mark.parametrize("comparison", ["<", "<="])
+def test_ast_requires_unmodeled_branches_to_be_unreachable(comparison: str) -> None:
+    values = ", ".join(map(str, range(17)))
+    result = diagnostics(
+        fixture(
+            f"    if y * y {comparison} 0:\n"
+            f"        values = [{values}]\n"
+            "        print(len(values))\n"
+            "    return x"
+        )
+    )
+    if LEAN_ENABLED and comparison == "<":
+        assert result == []
+    else:
+        assert any("undeclared effect console" in str(item["message"]) for item in result)
+
+
 def test_cli_project_check_and_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     dependency = tmp_path / "lean_fixture.py"
     dependency.write_text(MODULE, encoding="utf-8")
@@ -1056,6 +1073,32 @@ def calculate(x: int, count: int) -> int:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("loop", ["for item in range(count):", "while count > 0:"])
+def test_ast_carries_booleans_and_strings_through_loops(offset: int, loop: str) -> None:
+    decrement = "        count -= 1\n" if loop.startswith("while") else ""
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(count: int) -> int:
+    enabled = False
+    text = ""
+    {loop}
+        before = len(text)
+        text += "a"
+        divisor = len(text) - before + (0 if enabled else 1)
+        1 // (divisor - {offset})
+        enabled = True
+{decrement}    return 0
+"""
+    )
+    if LEAN_ENABLED and offset == 0:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
 @pytest.mark.parametrize("offset", [1, 0])
 def test_ast_break_keeps_updated_state_and_skips_loop_else(offset: int) -> None:
     result = diagnostics(
@@ -1096,6 +1139,79 @@ def calculate(count: int) -> int:
 """
     )
     if LEAN_ENABLED and offset == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("recovery", [0, 1])
+@pytest.mark.parametrize("loop", ["for item in range(count):", "while count > 0:"])
+def test_ast_handler_observes_current_iteration_assignments(recovery: int, loop: str) -> None:
+    decrement = "            count -= 1\n" if loop.startswith("while") else ""
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(denominator: int, count: int) -> int:
+    divisor = 0
+    try:
+        {loop}
+            divisor = denominator + {recovery}
+            1 // denominator
+{decrement}    except ZeroDivisionError:
+        return 1 // divisor
+    return 0
+"""
+    )
+    if LEAN_ENABLED and recovery == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("recovery", [0, 1])
+def test_ast_handler_catches_a_ranked_while_guard_failure(recovery: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(divisor: int, count: int) -> int:
+    try:
+        while count > 0 and 1 // divisor != 0:
+            count -= 1
+    except ZeroDivisionError:
+        return 1 // (divisor + {recovery})
+    return 0
+"""
+    )
+    if LEAN_ENABLED and recovery == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+@pytest.mark.parametrize("recovery", [0, 1])
+def test_ast_ranked_loop_return_runs_the_enclosing_finalizer(recovery: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(count: int) -> int:
+    divisor = 1
+    try:
+        while count > 0:
+            if count == 1:
+                divisor = count - 1 + {recovery}
+                return count
+            count -= 1
+        else:
+            divisor = 1
+    finally:
+        1 // divisor
+    return 0
+"""
+    )
+    if LEAN_ENABLED and recovery == 1:
         assert result == []
     else:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)
@@ -1399,6 +1515,29 @@ def calculate(x: int, divisor: int) -> int:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("declared", ["ConfigError", "TypeError"])
+def test_ast_can_prove_no_fallthrough_with_a_declared_custom_exception(declared: str) -> None:
+    result = diagnostics(
+        f"""from efct import partial, pure
+
+class ConfigError(ValueError):
+    pass
+
+class MissingConfig(ConfigError):
+    pass
+
+@pure(partial.Raise({declared}))
+def calculate(number: int) -> int:
+    if number * number >= 0:
+        raise MissingConfig("missing")
+"""
+    )
+    if LEAN_ENABLED and declared == "ConfigError":
+        assert result == []
+    else:
+        assert any(item["code"] == "P1105" for item in result)
+
+
 def test_ast_declared_raise_is_still_visible_to_callers() -> None:
     result = diagnostics(
         """from efct import partial, pure
@@ -1670,6 +1809,49 @@ def calculate(count: int) -> int:
         assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize(("kind", "value"), [("bool", "True"), ("None", "None")])
+def test_ast_checks_recursive_functions_with_non_integer_results(kind: str, value: str, offset: int) -> None:
+    result = diagnostics(
+        f"""from efct import pure
+
+@pure()
+def calculate(count: int) -> {kind}:
+    if count <= 0:
+        return {value}
+    1 // (count - 1 + {offset})
+    return calculate(count - 1)
+"""
+    )
+    if LEAN_ENABLED and offset == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+
+
+def test_ast_proves_termination_of_mutually_recursive_boolean_functions() -> None:
+    result = diagnostics(
+        """from efct import pure
+
+@pure()
+def even(count: int) -> bool:
+    if count <= 0:
+        return True
+    return odd(count - 1)
+
+@pure()
+def odd(count: int) -> bool:
+    if count <= 0:
+        return False
+    return even(count - 1)
+"""
+    )
+    if LEAN_ENABLED:
+        assert result == []
+    else:
+        assert any("diverge" in str(item["message"]) for item in result)
+
+
 @pytest.mark.parametrize("recovery", [1, 0])
 def test_ast_suppression_keeps_assignments_before_an_exception(recovery: int) -> None:
     result = diagnostics(
@@ -1789,16 +1971,20 @@ def check(values: tuple[int, ...]) -> None:
         assert any("undeclared effect console" in str(item["message"]) for item in result)
 
 
-def test_ast_variable_length_loop_does_not_reuse_an_old_target_binding() -> None:
+@pytest.mark.parametrize("offset", [0, 1])
+def test_ast_variable_length_loop_tracks_an_initialized_target_binding(offset: int) -> None:
     result = diagnostics(
         fixture(
             "    divisor = 1\n"
             "    for divisor in range(y):\n"
             "        pass\n"
-            "    return x // divisor"
+            f"    return x // (divisor * divisor + {offset})"
         )
     )
-    assert any("ZeroDivisionError" in str(item["message"]) for item in result)
+    if LEAN_ENABLED and offset == 1:
+        assert result == []
+    else:
+        assert any("ZeroDivisionError" in str(item["message"]) for item in result)
 
 
 def test_ast_does_not_model_an_external_range_as_the_builtin() -> None:
